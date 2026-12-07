@@ -57,8 +57,14 @@ type SensorRow = {
   id: string;
   sensor_code: string;
   status: string;
-  last_reading_at: string | null;
 };
+
+/* ============================================================
+   SETTINGS
+   ============================================================ */
+
+const POLL_MS = 10_000; // backup refresh every 10 seconds
+const SENSOR_ONLINE_WINDOW_MS = 5 * 60 * 1000; // online = reading within 5 min
 
 /* ============================================================
    HELPERS
@@ -83,7 +89,6 @@ function timeAgo(iso: string) {
   if (mins < 60) return `${mins} min ago`;
 
   const hrs = Math.floor(mins / 60);
-
   if (hrs < 24) return `${hrs} hr ago`;
 
   const days = Math.floor(hrs / 24);
@@ -94,30 +99,15 @@ function alertColor(alertType: string) {
   const t = alertType.toLowerCase();
 
   if (t.includes("normal") || t.includes("resolved")) {
-    return {
-      dot: "#22c55e",
-      label: "badge-success",
-    };
+    return { dot: "#22c55e", label: "badge-success" };
   }
-
   if (t.includes("high") || t.includes("critical")) {
-    return {
-      dot: "#ef4444",
-      label: "badge-danger",
-    };
+    return { dot: "#ef4444", label: "badge-danger" };
   }
-
   if (t.includes("low")) {
-    return {
-      dot: "#f97316",
-      label: "badge-warning",
-    };
+    return { dot: "#f97316", label: "badge-warning" };
   }
-
-  return {
-    dot: "#94a3b8",
-    label: "badge-info",
-  };
+  return { dot: "#94a3b8", label: "badge-info" };
 }
 
 function formatAlertType(alertType: string) {
@@ -132,6 +122,24 @@ function formatAction(action: string) {
     .split("_")
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(" ");
+}
+
+const fmtTemp = (v: number) => `${Number(v).toFixed(1)}°C`;
+const fmtPh = (v: number) => Number(v).toFixed(2);
+const fmtHum = (v: number) => `${Number(v).toFixed(1)}%`;
+
+/*
+ * Merge a new reading into the previous one.
+ * If the new row has a NULL value (for example pH is not sent yet),
+ * keep the last known value instead of blanking the card.
+ */
+function mergeReading(prev: Reading | null, row: Reading): Reading {
+  return {
+    temperature: row.temperature ?? prev?.temperature ?? null,
+    ph: row.ph ?? prev?.ph ?? null,
+    humidity: row.humidity ?? prev?.humidity ?? null,
+    recorded_at: row.recorded_at,
+  };
 }
 
 /* ============================================================
@@ -166,15 +174,99 @@ export default function FarmerDashboardPage() {
   const [phRange, setPhRange] = useState<{
     min: number | null;
     max: number | null;
-  }>({
-    min: null,
-    max: null,
-  });
+  }>({ min: null, max: null });
+
+  // Re-render every 30s so "online/offline" and "x min ago" stay fresh.
+  const [, setNow] = useState(Date.now());
 
   const mainBatch = batches[0] ?? null;
+  const batchKey = batches.map((b) => b.id).join(",");
 
   /* ============================================================
-     LOAD DATA
+     LIVE DATA FETCHERS
+     ============================================================ */
+
+  /*
+   * Latest value of EACH metric for one batch.
+   * Looks at the newest 30 rows and takes the first non-null
+   * temperature, pH, and humidity separately.
+   */
+  async function fetchLatestReading(
+    batchId: string
+  ): Promise<Reading | null> {
+    const { data, error } = await supabase
+      .from("sensor_readings")
+      .select("temperature, ph, humidity, recorded_at")
+      .eq("batch_id", batchId)
+      .order("recorded_at", { ascending: false })
+      .limit(30);
+
+    if (error) {
+      console.error("Latest reading error:", error);
+      return null;
+    }
+    if (!data || data.length === 0) return null;
+
+    const rows = data as Reading[];
+
+    return {
+      temperature: rows.find((r) => r.temperature != null)?.temperature ?? null,
+      ph: rows.find((r) => r.ph != null)?.ph ?? null,
+      humidity: rows.find((r) => r.humidity != null)?.humidity ?? null,
+      recorded_at: rows[0].recorded_at,
+    };
+  }
+
+  async function fetchLatestHeater(batchId: string): Promise<string | null> {
+    const { data } = await supabase
+      .from("actuator_logs")
+      .select("action")
+      .eq("batch_id", batchId)
+      .order("activated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    return data?.action ?? null;
+  }
+
+  async function refreshLive(batchList: Batch[]) {
+    if (batchList.length === 0) return;
+
+    const readingEntries: Record<string, Reading | null> = {};
+    const heaterEntries: Record<string, string | null> = {};
+
+    await Promise.all(
+      batchList.map(async (b) => {
+        const [reading, heater] = await Promise.all([
+          fetchLatestReading(b.id),
+          fetchLatestHeater(b.id),
+        ]);
+        readingEntries[b.id] = reading;
+        heaterEntries[b.id] = heater;
+      })
+    );
+
+    setBatchReadings(readingEntries);
+    setBatchHeaterState(heaterEntries);
+  }
+
+  async function fetchAlerts(batchIds: string[]) {
+    if (batchIds.length === 0) return;
+
+    const { data } = await supabase
+      .from("alerts")
+      .select(
+        "id, batch_id, alert_type, status, temperature_value, ph_value, humidity_value, created_at"
+      )
+      .in("batch_id", batchIds)
+      .order("created_at", { ascending: false })
+      .limit(5);
+
+    setAlerts(data ?? []);
+  }
+
+  /* ============================================================
+     LOAD DATA (initial)
      ============================================================ */
 
   async function loadData() {
@@ -203,20 +295,10 @@ export default function FarmerDashboardPage() {
 
       /* ---------- pH thresholds ---------- */
 
-      const [{ data: minPhRow }, { data: maxPhRow }] =
-        await Promise.all([
-          supabase
-            .from("min_ph")
-            .select("numeric")
-            .limit(1)
-            .maybeSingle(),
-
-          supabase
-            .from("max_ph")
-            .select("numeric")
-            .limit(1)
-            .maybeSingle(),
-        ]);
+      const [{ data: minPhRow }, { data: maxPhRow }] = await Promise.all([
+        supabase.from("min_ph").select("numeric").limit(1).maybeSingle(),
+        supabase.from("max_ph").select("numeric").limit(1).maybeSingle(),
+      ]);
 
       setPhRange({
         min: minPhRow?.numeric ?? null,
@@ -235,12 +317,10 @@ export default function FarmerDashboardPage() {
         .order("start_date", { ascending: false });
 
       const activeBatches = batchRows ?? [];
-
       setBatches(activeBatches);
 
       if (activeBatches.length > 0) {
         const primary = activeBatches[0];
-
         const batchIds = activeBatches.map((b) => b.id);
 
         /* ---------- Farm ---------- */
@@ -253,13 +333,12 @@ export default function FarmerDashboardPage() {
 
         setFarmName(farm?.name ?? null);
 
-        /* ---------- Sensor ---------- */
+        /* ---------- Sensor (linked by batch_id) ---------- */
 
         const { data: sensorRow } = await supabase
           .from("sensors")
-          .select("id, sensor_code, status, last_reading_at")
-          .eq("farm_id", primary.farm_id)
-          .order("last_reading_at", { ascending: false })
+          .select("id, sensor_code, status")
+          .in("batch_id", batchIds)
           .limit(1)
           .maybeSingle();
 
@@ -267,47 +346,13 @@ export default function FarmerDashboardPage() {
 
         /* ---------- Readings + heater ---------- */
 
-        const readingEntries: Record<string, Reading | null> = {};
-        const heaterEntries: Record<string, string | null> = {};
-
-        await Promise.all(
-          activeBatches.map(async (b) => {
-            const [{ data: reading }, { data: actuatorLog }] =
-              await Promise.all([
-                supabase
-                  .from("sensor_readings")
-                  .select(
-                    "temperature, ph, humidity, recorded_at"
-                  )
-                  .eq("batch_id", b.id)
-                  .order("recorded_at", { ascending: false })
-                  .limit(1)
-                  .maybeSingle(),
-
-                supabase
-                  .from("actuator_logs")
-                  .select("action")
-                  .eq("batch_id", b.id)
-                  .order("activated_at", { ascending: false })
-                  .limit(1)
-                  .maybeSingle(),
-              ]);
-
-            readingEntries[b.id] = reading ?? null;
-            heaterEntries[b.id] = actuatorLog?.action ?? null;
-          })
-        );
-
-        setBatchReadings(readingEntries);
-        setBatchHeaterState(heaterEntries);
+        await refreshLive(activeBatches);
 
         /* ---------- Next turning ---------- */
 
         const { data: turning } = await supabase
           .from("turning_schedules")
-          .select(
-            "id, batch_id, turning_number, scheduled_at, status"
-          )
+          .select("id, batch_id, turning_number, scheduled_at, status")
           .eq("batch_id", primary.id)
           .eq("status", "pending")
           .order("scheduled_at", { ascending: true })
@@ -326,9 +371,7 @@ export default function FarmerDashboardPage() {
 
         const { data: todays } = await supabase
           .from("turning_schedules")
-          .select(
-            "id, batch_id, turning_number, scheduled_at, status"
-          )
+          .select("id, batch_id, turning_number, scheduled_at, status")
           .in("batch_id", batchIds)
           .gte("scheduled_at", startOfDay.toISOString())
           .lte("scheduled_at", endOfDay.toISOString())
@@ -338,16 +381,7 @@ export default function FarmerDashboardPage() {
 
         /* ---------- Alerts ---------- */
 
-        const { data: alertRows } = await supabase
-          .from("alerts")
-          .select(
-            "id, batch_id, alert_type, status, temperature_value, ph_value, humidity_value, created_at"
-          )
-          .in("batch_id", batchIds)
-          .order("created_at", { ascending: false })
-          .limit(5);
-
-        setAlerts(alertRows ?? []);
+        await fetchAlerts(batchIds);
       } else {
         setFarmName(null);
         setSensor(null);
@@ -376,79 +410,73 @@ export default function FarmerDashboardPage() {
 
   useEffect(() => {
     loadData();
-
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* ============================================================
-     REALTIME
+     REALTIME (no page reload needed)
+     Listens to ALL of the farmer's active batches.
      ============================================================ */
 
   useEffect(() => {
-    if (!mainBatch) return;
+    if (batches.length === 0) return;
+
+    const batchIds = batches.map((b) => b.id);
+    const mainId = batches[0].id;
 
     const channel = supabase
-      .channel(`farmer-dashboard-${mainBatch.id}`)
+      .channel(`farmer-dashboard-${mainId}`)
 
+      // New sensor reading from the ESP32
       .on(
         "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "sensor_readings",
-          filter: `batch_id=eq.${mainBatch.id}`,
-        },
+        { event: "INSERT", schema: "public", table: "sensor_readings" },
         (payload) => {
-          const row = payload.new as Reading;
+          const row = payload.new as Reading & { batch_id: string };
+
+          if (!batchIds.includes(row.batch_id)) return;
 
           setBatchReadings((prev) => ({
             ...prev,
-            [mainBatch.id]: row,
+            [row.batch_id]: mergeReading(prev[row.batch_id] ?? null, row),
           }));
         }
       )
 
+      // Heater (actuator) changes
       .on(
         "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "alerts",
-          filter: `batch_id=eq.${mainBatch.id}`,
-        },
-        () => {
-          supabase
-            .from("alerts")
-            .select(
-              "id, batch_id, alert_type, status, temperature_value, ph_value, humidity_value, created_at"
-            )
-            .in(
-              "batch_id",
-              batches.map((b) => b.id)
-            )
-            .order("created_at", { ascending: false })
-            .limit(5)
-            .then(({ data }) => {
-              setAlerts(data ?? []);
-            });
+        { event: "INSERT", schema: "public", table: "actuator_logs" },
+        (payload) => {
+          const row = payload.new as { batch_id: string; action: string };
+
+          if (!batchIds.includes(row.batch_id)) return;
+
+          setBatchHeaterState((prev) => ({
+            ...prev,
+            [row.batch_id]: row.action ?? null,
+          }));
         }
       )
 
+      // Alerts
       .on(
         "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "turning_schedules",
-          filter: `batch_id=eq.${mainBatch.id}`,
-        },
+        { event: "*", schema: "public", table: "alerts" },
+        () => {
+          fetchAlerts(batchIds);
+        }
+      )
+
+      // Turning schedule
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "turning_schedules" },
         () => {
           supabase
             .from("turning_schedules")
-            .select(
-              "id, batch_id, turning_number, scheduled_at, status"
-            )
-            .eq("batch_id", mainBatch.id)
+            .select("id, batch_id, turning_number, scheduled_at, status")
+            .eq("batch_id", mainId)
             .eq("status", "pending")
             .order("scheduled_at", { ascending: true })
             .limit(1)
@@ -459,25 +487,50 @@ export default function FarmerDashboardPage() {
         }
       )
 
-      .subscribe();
+      .subscribe((status) => {
+        // Should print "SUBSCRIBED" in the browser console.
+        console.log("Realtime status:", status);
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mainBatch?.id, supabase]);
+  }, [batchKey, supabase]);
+
+  /* ============================================================
+     POLLING BACKUP
+     Keeps data fresh if realtime disconnects or the tab was asleep.
+     ============================================================ */
+
+  useEffect(() => {
+    if (batches.length === 0) return;
+
+    const refresh = () => {
+      refreshLive(batches);
+      setNow(Date.now());
+    };
+
+    const id = setInterval(refresh, POLL_MS);
+
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [batchKey]);
 
   /* ============================================================
      DISPLAY VALUES
      ============================================================ */
 
-  const batchLabel = (batchId: string) => {
-    return (
-      batches.find((b) => b.id === batchId)?.batch_code ??
-      "Unknown batch"
-    );
-  };
+  const batchLabel = (batchId: string) =>
+    batches.find((b) => b.id === batchId)?.batch_code ?? "Unknown batch";
 
   const primaryReading = mainBatch
     ? batchReadings[mainBatch.id] ?? null
@@ -489,26 +542,34 @@ export default function FarmerDashboardPage() {
 
   const tempInRange =
     primaryReading?.temperature != null
-      ? primaryReading.temperature >= 45 &&
-        primaryReading.temperature <= 50
+      ? primaryReading.temperature >= 45 && primaryReading.temperature <= 50
       : null;
 
   const phInRange =
-    primaryReading?.ph != null &&
-    phRange.min != null &&
-    phRange.max != null
-      ? primaryReading.ph >= phRange.min &&
-        primaryReading.ph <= phRange.max
+    primaryReading?.ph != null && phRange.min != null && phRange.max != null
+      ? primaryReading.ph >= phRange.min && primaryReading.ph <= phRange.max
       : null;
 
+  // Sensor is "online" if a reading arrived in the last 5 minutes.
+  const sensorOnline: boolean | null = primaryReading?.recorded_at
+    ? Date.now() - new Date(primaryReading.recorded_at).getTime() <=
+      SENSOR_ONLINE_WINDOW_MS
+    : null;
+
   const lastUpdatedLabel = primaryReading?.recorded_at
-    ? new Date(
-        primaryReading.recorded_at
-      ).toLocaleTimeString([], {
+    ? new Date(primaryReading.recorded_at).toLocaleTimeString([], {
         hour: "numeric",
         minute: "2-digit",
       })
     : "—";
+
+  const systemLabel = dbError
+    ? "Connection issue"
+    : sensorOnline === false
+    ? "Sensor offline"
+    : "System Operational";
+
+  const systemIsError = dbError || sensorOnline === false;
 
   /* ============================================================
      LOADING
@@ -520,7 +581,6 @@ export default function FarmerDashboardPage() {
         <div className="fd-header">
           <div>
             <h1>Dashboard</h1>
-
             <div className="page-subtitle">
               Your fermentation batch at a glance
             </div>
@@ -528,9 +588,7 @@ export default function FarmerDashboardPage() {
         </div>
 
         <div className="card fd-loading-card">
-          <p style={{ color: "var(--color-text-muted)" }}>
-            Loading...
-          </p>
+          <p style={{ color: "var(--color-text-muted)" }}>Loading...</p>
         </div>
 
         <style jsx>{styles}</style>
@@ -544,19 +602,13 @@ export default function FarmerDashboardPage() {
 
   return (
     <div className="fd-page">
-      {/* ======================================================
-          HEADER
-      ====================================================== */}
-
+      {/* HEADER */}
       <div className="fd-header">
         <div className="fd-header-left">
-          <h1>
-            Good morning, {farmerName || "Farmer"}! 👋
-          </h1>
+          <h1>Good morning, {farmerName || "Farmer"}! 👋</h1>
 
           <div className="page-subtitle">
-            Here's the current status of your cacao fermentation
-            batch.
+            Here's the current status of your cacao fermentation batch.
           </div>
         </div>
 
@@ -564,15 +616,10 @@ export default function FarmerDashboardPage() {
           <div className="fd-system-line">
             <span
               className={`fd-status-dot ${
-                dbError ? "fd-status-error" : ""
+                systemIsError ? "fd-status-error" : ""
               }`}
             />
-
-            <span>
-              {dbError
-                ? "Connection issue"
-                : "System Operational"}
-            </span>
+            <span>{systemLabel}</span>
           </div>
 
           <div className="fd-last-updated">
@@ -581,10 +628,7 @@ export default function FarmerDashboardPage() {
         </div>
       </div>
 
-      {/* ======================================================
-          EMPTY STATE
-      ====================================================== */}
-
+      {/* EMPTY STATE */}
       {!mainBatch ? (
         <div className="card fd-empty-card">
           <div className="fd-empty-icon">🌱</div>
@@ -592,15 +636,12 @@ export default function FarmerDashboardPage() {
           <h3>No Active Fermentation Batch</h3>
 
           <p>
-            You don't have an active fermentation batch right
-            now. Once your admin creates one for your farm,
-            it'll show up here.
+            You don't have an active fermentation batch right now. Once your
+            admin creates one for your farm, it'll show up here.
           </p>
 
           <div className="fd-monitor-list">
-            <div className="fd-monitor-title">
-              What you can monitor:
-            </div>
+            <div className="fd-monitor-title">What you can monitor:</div>
 
             <ul>
               <li>Temperature</li>
@@ -613,22 +654,16 @@ export default function FarmerDashboardPage() {
         </div>
       ) : (
         <>
-          {/* ==================================================
-              ACTIVE BATCH + PROGRESS
-          ================================================== */}
-
+          {/* ACTIVE BATCH + PROGRESS */}
           <div className="fd-main-grid">
             {/* Active Batch */}
-
             <div className="card fd-batch-card">
               <span className="badge badge-info fd-active-badge">
                 Active Fermentation Batch
               </span>
 
               <div className="fd-batch-title-row">
-                <div className="fd-batch-code">
-                  {mainBatch.batch_code}
-                </div>
+                <div className="fd-batch-code">{mainBatch.batch_code}</div>
 
                 <span className="badge badge-info">
                   Day {fermentationDay(mainBatch.start_date)}
@@ -636,135 +671,98 @@ export default function FarmerDashboardPage() {
               </div>
 
               {farmName && (
-                <div className="fd-farm-name">
-                  Farm: {farmName}
-                </div>
+                <div className="fd-farm-name">Farm: {farmName}</div>
               )}
 
               {/* Metrics */}
-
               <div className="fd-metrics-grid">
                 {/* Temperature */}
-
                 <div className="fd-metric">
-                  <div className="stat-card-label">
-                    Temperature
-                  </div>
+                  <div className="stat-card-label">Temperature</div>
 
                   {primaryReading?.temperature != null ? (
                     <>
                       <div className="stat-card-value">
-                        {primaryReading.temperature}°C
+                        {fmtTemp(primaryReading.temperature)}
                       </div>
 
                       <span
                         className={`badge ${
-                          tempInRange
-                            ? "badge-success"
-                            : "badge-danger"
+                          tempInRange ? "badge-success" : "badge-danger"
                         }`}
                       >
-                        {tempInRange
-                          ? "Normal"
-                          : "Out of range"}
+                        {tempInRange ? "Normal" : "Out of range"}
                       </span>
                     </>
                   ) : (
-                    <div className="fd-no-reading">
-                      No current reading
-                    </div>
+                    <div className="fd-no-reading">No current reading</div>
                   )}
                 </div>
 
                 {/* pH */}
-
                 <div className="fd-metric">
-                  <div className="stat-card-label">
-                    pH Level
-                  </div>
+                  <div className="stat-card-label">pH Level</div>
 
                   {primaryReading?.ph != null ? (
                     <>
                       <div className="stat-card-value">
-                        {primaryReading.ph}
+                        {fmtPh(primaryReading.ph)}
                       </div>
 
                       {phInRange != null && (
                         <span
                           className={`badge ${
-                            phInRange
-                              ? "badge-success"
-                              : "badge-danger"
+                            phInRange ? "badge-success" : "badge-danger"
                           }`}
                         >
-                          {phInRange
-                            ? "Normal"
-                            : "Out of range"}
+                          {phInRange ? "Normal" : "Out of range"}
                         </span>
                       )}
                     </>
                   ) : (
-                    <div className="fd-no-reading">
-                      No current reading
-                    </div>
+                    <div className="fd-no-reading">No current reading</div>
                   )}
                 </div>
 
                 {/* Humidity */}
-
                 <div className="fd-metric">
-                  <div className="stat-card-label">
-                    Humidity
-                  </div>
+                  <div className="stat-card-label">Humidity</div>
 
                   {primaryReading?.humidity != null ? (
                     <div className="stat-card-value">
-                      {primaryReading.humidity}%
+                      {fmtHum(primaryReading.humidity)}
                     </div>
                   ) : (
-                    <div className="fd-no-reading">
-                      No current reading
-                    </div>
+                    <div className="fd-no-reading">No current reading</div>
                   )}
                 </div>
               </div>
 
               {/* Heater */}
-
               <div className="fd-batch-footer">
                 <div>
-                  <div className="stat-card-label">
-                    Heating Element
-                  </div>
+                  <div className="stat-card-label">Heating Element</div>
 
                   <div className="fd-heater-status">
-                    {primaryHeater == null ? (
-                      "No data available"
-                    ) : primaryHeater
-                        .toLowerCase()
-                        .includes("on") ? (
-                      "🔥 ON"
-                    ) : (
-                      "OFF"
-                    )}
+                    {primaryHeater == null
+                      ? "No data available"
+                      : primaryHeater.toLowerCase().includes("on")
+                      ? "🔥 ON"
+                      : "OFF"}
                   </div>
                 </div>
 
                 <div className="fd-started">
                   Started{" "}
-                  {new Date(
-                    mainBatch.start_date
-                  ).toLocaleDateString(undefined, {
-                    month: "long",
-                    day: "numeric",
-                    year: "numeric",
-                  })}
+                  {new Date(mainBatch.start_date).toLocaleDateString(
+                    undefined,
+                    { month: "long", day: "numeric", year: "numeric" }
+                  )}
                 </div>
               </div>
             </div>
 
             {/* Fermentation Progress */}
-
             <div className="card fd-progress-card">
               <div className="stat-card-label fd-progress-label">
                 Fermentation Progress
@@ -776,34 +774,25 @@ export default function FarmerDashboardPage() {
 
               <div className="fd-progress-start">
                 Started{" "}
-                {new Date(
-                  mainBatch.start_date
-                ).toLocaleDateString(undefined, {
+                {new Date(mainBatch.start_date).toLocaleDateString(undefined, {
                   month: "short",
                   day: "numeric",
                 })}
               </div>
 
-              <div className="fd-progress-icon">
-                🌱
-              </div>
+              <div className="fd-progress-icon">🌱</div>
 
               <p>
-                Keep monitoring the temperature, pH, and
-                humidity for optimal fermentation.
+                Keep monitoring the temperature, pH, and humidity for optimal
+                fermentation.
               </p>
             </div>
           </div>
 
-          {/* ==================================================
-              ACTIVE BATCHES
-          ================================================== */}
-
+          {/* ACTIVE BATCHES TABLE */}
           {batches.length > 1 && (
             <div className="card fd-section-card">
-              <div className="fd-section-title">
-                Your Active Batches
-              </div>
+              <div className="fd-section-title">Your Active Batches</div>
 
               <div className="fd-table-wrap">
                 <table className="fd-table">
@@ -813,6 +802,7 @@ export default function FarmerDashboardPage() {
                       <th>Day</th>
                       <th>Temperature</th>
                       <th>pH</th>
+                      <th>Humidity</th>
                       <th>Heater</th>
                     </tr>
                   </thead>
@@ -827,32 +817,20 @@ export default function FarmerDashboardPage() {
                           <td>
                             <strong>{b.batch_code}</strong>
                           </td>
-
-                          <td>
-                            Day{" "}
-                            {fermentationDay(
-                              b.start_date
-                            )}
-                          </td>
-
+                          <td>Day {fermentationDay(b.start_date)}</td>
                           <td>
                             {r?.temperature != null
-                              ? `${r.temperature}°C`
+                              ? fmtTemp(r.temperature)
                               : "—"}
                           </td>
-
+                          <td>{r?.ph != null ? fmtPh(r.ph) : "—"}</td>
                           <td>
-                            {r?.ph != null
-                              ? r.ph
-                              : "—"}
+                            {r?.humidity != null ? fmtHum(r.humidity) : "—"}
                           </td>
-
                           <td>
                             {h == null
                               ? "—"
-                              : h
-                                  .toLowerCase()
-                                  .includes("on")
+                              : h.toLowerCase().includes("on")
                               ? "ON"
                               : "OFF"}
                           </td>
@@ -865,22 +843,14 @@ export default function FarmerDashboardPage() {
             </div>
           )}
 
-          {/* ==================================================
-              ALERTS + TURNING
-          ================================================== */}
-
+          {/* ALERTS + TURNING */}
           <div className="fd-two-column-grid">
             {/* Recent Alerts */}
-
             <div className="card fd-section-card">
-              <div className="fd-section-title">
-                Recent Alerts
-              </div>
+              <div className="fd-section-title">Recent Alerts</div>
 
               {alerts.length === 0 ? (
-                <p className="fd-muted">
-                  No recent alerts.
-                </p>
+                <p className="fd-muted">No recent alerts.</p>
               ) : (
                 <div className="fd-list">
                   {alerts.map((a) => {
@@ -896,32 +866,21 @@ export default function FarmerDashboardPage() {
                         : null;
 
                     return (
-                      <div
-                        key={a.id}
-                        className="fd-alert-row"
-                      >
+                      <div key={a.id} className="fd-alert-row">
                         <div className="fd-alert-left">
                           <span
                             className="fd-alert-dot"
-                            style={{
-                              background: c.dot,
-                            }}
+                            style={{ background: c.dot }}
                           />
 
                           <div className="fd-alert-content">
                             <div className="fd-alert-title">
-                              {formatAlertType(
-                                a.alert_type
-                              )}
+                              {formatAlertType(a.alert_type)}
                             </div>
 
                             <div className="fd-alert-detail">
-                              Batch{" "}
-                              {batchLabel(a.batch_id)}
-
-                              {value
-                                ? ` · ${value}`
-                                : ""}
+                              Batch {batchLabel(a.batch_id)}
+                              {value ? ` · ${value}` : ""}
                             </div>
                           </div>
                         </div>
@@ -937,37 +896,25 @@ export default function FarmerDashboardPage() {
             </div>
 
             {/* Today's Turning */}
-
             <div className="card fd-section-card">
-              <div className="fd-section-title">
-                Today's Turning Schedule
-              </div>
+              <div className="fd-section-title">Today's Turning Schedule</div>
 
               {todaysTurnings.length === 0 ? (
-                <p className="fd-muted">
-                  No turnings scheduled for today.
-                </p>
+                <p className="fd-muted">No turnings scheduled for today.</p>
               ) : (
                 <div className="fd-list">
                   {todaysTurnings.map((t) => (
-                    <div
-                      key={t.id}
-                      className="fd-turning-row"
-                    >
+                    <div key={t.id} className="fd-turning-row">
                       <div>
                         <div className="fd-turning-time">
-                          {new Date(
-                            t.scheduled_at
-                          ).toLocaleTimeString([], {
+                          {new Date(t.scheduled_at).toLocaleTimeString([], {
                             hour: "numeric",
                             minute: "2-digit",
                           })}
                         </div>
 
                         <div className="fd-turning-detail">
-                          Batch{" "}
-                          {batchLabel(t.batch_id)} ·
-                          Turning #
+                          Batch {batchLabel(t.batch_id)} · Turning #
                           {t.turning_number}
                         </div>
                       </div>
@@ -988,66 +935,76 @@ export default function FarmerDashboardPage() {
 
               {nextTurning && (
                 <div className="fd-next-turning">
-                  <div className="stat-card-label">
-                    Next turning
-                  </div>
+                  <div className="stat-card-label">Next turning</div>
 
                   <TurningCountdown
-                    scheduledAt={
-                      nextTurning.scheduled_at
-                    }
-                    turningNumber={
-                      nextTurning.turning_number
-                    }
+                    scheduledAt={nextTurning.scheduled_at}
+                    turningNumber={nextTurning.turning_number}
                   />
                 </div>
               )}
             </div>
           </div>
 
-          {/* ==================================================
-              SYSTEM STATUS + ACTIVITY
-          ================================================== */}
-
+          {/* SYSTEM STATUS + ACTIVITY */}
           <div className="fd-two-column-grid fd-bottom-grid">
             {/* System Status */}
-
             <div className="card fd-section-card">
-              <div className="fd-section-title">
-                System Status
+              <div className="fd-section-title">System Status</div>
+
+              <div className="fd-status-row">
+                <span>
+                  Sensor{sensor?.sensor_code ? ` (${sensor.sensor_code})` : ""}
+                </span>
+
+                {sensor == null ? (
+                  <span className="badge badge-info">Not linked</span>
+                ) : (
+                  <span
+                    className={`badge ${
+                      sensorOnline === false ? "badge-danger" : "badge-success"
+                    }`}
+                  >
+                    {sensorOnline === false ? "Offline" : "Online"}
+                  </span>
+                )}
               </div>
 
-              
+              <div className="fd-status-row">
+                <span>Last reading</span>
+                <span className="fd-muted">
+                  {primaryReading?.recorded_at
+                    ? timeAgo(primaryReading.recorded_at)
+                    : "No data yet"}
+                </span>
+              </div>
 
-            
+              <div className="fd-status-row">
+                <span>Heating element</span>
+                <span className="fd-muted">
+                  {primaryHeater == null
+                    ? "No data"
+                    : primaryHeater.toLowerCase().includes("on")
+                    ? "ON"
+                    : "OFF"}
+                </span>
+              </div>
             </div>
 
             {/* Recent Activity */}
-
             <div className="card fd-section-card">
-              <div className="fd-section-title">
-                Recent System Activity
-              </div>
+              <div className="fd-section-title">Recent System Activity</div>
 
               {activity.length === 0 ? (
-                <p className="fd-muted">
-                  No recent activity.
-                </p>
+                <p className="fd-muted">No recent activity.</p>
               ) : (
                 <div className="fd-list">
                   {activity.map((a) => (
-                    <div
-                      key={a.id}
-                      className="fd-activity-row"
-                    >
-                      <span>
-                        {formatAction(a.action)}
-                      </span>
+                    <div key={a.id} className="fd-activity-row">
+                      <span>{formatAction(a.action)}</span>
 
                       <span className="fd-activity-time">
-                        {new Date(
-                          a.created_at
-                        ).toLocaleTimeString([], {
+                        {new Date(a.created_at).toLocaleTimeString([], {
                           hour: "numeric",
                           minute: "2-digit",
                         })}
@@ -1061,10 +1018,6 @@ export default function FarmerDashboardPage() {
         </>
       )}
 
-      {/* ======================================================
-          RESPONSIVE STYLES
-      ====================================================== */}
-
       <style jsx>{styles}</style>
     </div>
   );
@@ -1075,10 +1028,6 @@ export default function FarmerDashboardPage() {
    ============================================================ */
 
 const styles = `
-  /* ==========================================================
-     PAGE
-  ========================================================== */
-
   .fd-page {
     width: 100%;
     max-width: 100%;
@@ -1089,10 +1038,6 @@ const styles = `
   .fd-loading-card {
     padding: 24px;
   }
-
-  /* ==========================================================
-     HEADER
-  ========================================================== */
 
   .fd-header {
     display: flex;
@@ -1142,10 +1087,6 @@ const styles = `
     margin-top: 3px;
   }
 
-  /* ==========================================================
-     MAIN GRID
-  ========================================================== */
-
   .fd-main-grid {
     display: grid;
     grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
@@ -1156,10 +1097,6 @@ const styles = `
   .fd-main-grid > * {
     min-width: 0;
   }
-
-  /* ==========================================================
-     ACTIVE BATCH
-  ========================================================== */
 
   .fd-batch-card {
     min-width: 0;
@@ -1190,10 +1127,6 @@ const styles = `
     margin-bottom: 14px;
   }
 
-  /* ==========================================================
-     METRICS
-  ========================================================== */
-
   .fd-metrics-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1210,10 +1143,6 @@ const styles = `
     font-size: 13.5px;
     margin-top: 6px;
   }
-
-  /* ==========================================================
-     BATCH FOOTER
-  ========================================================== */
 
   .fd-batch-footer {
     padding-top: 12px;
@@ -1233,10 +1162,6 @@ const styles = `
     color: var(--color-text-muted);
     text-align: right;
   }
-
-  /* ==========================================================
-     PROGRESS
-  ========================================================== */
 
   .fd-progress-card {
     text-align: center;
@@ -1272,10 +1197,6 @@ const styles = `
     margin: 0;
   }
 
-  /* ==========================================================
-     TWO COLUMN SECTIONS
-  ========================================================== */
-
   .fd-two-column-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1307,10 +1228,6 @@ const styles = `
     font-size: 13.5px;
     margin: 0;
   }
-
-  /* ==========================================================
-     ALERTS
-  ========================================================== */
 
   .fd-list {
     width: 100%;
@@ -1368,10 +1285,6 @@ const styles = `
     flex-shrink: 0;
   }
 
-  /* ==========================================================
-     TURNING
-  ========================================================== */
-
   .fd-turning-row {
     display: flex;
     justify-content: space-between;
@@ -1402,10 +1315,6 @@ const styles = `
     border-top: 1px solid var(--color-border);
   }
 
-  /* ==========================================================
-     SYSTEM STATUS
-  ========================================================== */
-
   .fd-status-row {
     display: flex;
     justify-content: space-between;
@@ -1419,10 +1328,6 @@ const styles = `
   .fd-status-row:last-child {
     border-bottom: none;
   }
-
-  /* ==========================================================
-     ACTIVITY
-  ========================================================== */
 
   .fd-activity-row {
     display: flex;
@@ -1442,10 +1347,6 @@ const styles = `
     color: var(--color-text-muted);
     white-space: nowrap;
   }
-
-  /* ==========================================================
-     TABLE
-  ========================================================== */
 
   .fd-section-card:has(.fd-table-wrap) {
     margin-bottom: 20px;
@@ -1477,10 +1378,6 @@ const styles = `
     border-top: 1px solid var(--color-border);
     white-space: nowrap;
   }
-
-  /* ==========================================================
-     EMPTY STATE
-  ========================================================== */
 
   .fd-empty-card {
     padding: 28px;
@@ -1518,10 +1415,6 @@ const styles = `
     line-height: 1.7;
   }
 
-  /* ==========================================================
-     TABLET
-  ========================================================== */
-
   @media (max-width: 900px) {
     .fd-main-grid {
       grid-template-columns: 1fr;
@@ -1540,18 +1433,12 @@ const styles = `
     }
   }
 
-  /* ==========================================================
-     MOBILE
-  ========================================================== */
-
   @media (max-width: 640px) {
     .fd-page {
       width: 100%;
       max-width: 100%;
       overflow-x: hidden;
     }
-
-    /* Header */
 
     .fd-header {
       flex-direction: column;
@@ -1574,15 +1461,11 @@ const styles = `
       justify-content: flex-start;
     }
 
-    /* Main grid */
-
     .fd-main-grid {
       grid-template-columns: 1fr;
       gap: 12px;
       margin-bottom: 12px;
     }
-
-    /* Cards */
 
     .fd-batch-card,
     .fd-progress-card,
@@ -1599,8 +1482,6 @@ const styles = `
       padding: 17px;
     }
 
-    /* Batch */
-
     .fd-batch-code {
       font-size: 19px;
     }
@@ -1608,8 +1489,6 @@ const styles = `
     .fd-farm-name {
       margin-bottom: 10px;
     }
-
-    /* Metrics become vertical */
 
     .fd-metrics-grid {
       grid-template-columns: 1fr;
@@ -1633,8 +1512,6 @@ const styles = `
       margin-bottom: 5px;
     }
 
-    /* Footer */
-
     .fd-batch-footer {
       flex-direction: column;
       align-items: flex-start;
@@ -1644,8 +1521,6 @@ const styles = `
     .fd-started {
       text-align: left;
     }
-
-    /* Progress */
 
     .fd-progress-card {
       text-align: left;
@@ -1659,15 +1534,11 @@ const styles = `
       display: none;
     }
 
-    /* Two-column sections become one column */
-
     .fd-two-column-grid {
       grid-template-columns: 1fr;
       gap: 12px;
       margin-bottom: 12px;
     }
-
-    /* Alerts */
 
     .fd-alert-row {
       gap: 8px;
@@ -1681,19 +1552,13 @@ const styles = `
       line-height: 1.4;
     }
 
-    /* Turning */
-
     .fd-turning-row {
       align-items: flex-start;
     }
 
-    /* System status */
-
     .fd-status-row {
       padding: 10px 0;
     }
-
-    /* Table */
 
     .fd-section-card:has(.fd-table-wrap) {
       margin-bottom: 12px;
@@ -1704,22 +1569,14 @@ const styles = `
       width: calc(100% + 4px);
     }
 
-    /* Empty */
-
     .fd-empty-card {
       padding: 20px;
     }
-
-    /* Badges */
 
     .badge {
       font-size: 11px;
     }
   }
-
-  /* ==========================================================
-     SMALL PHONE
-  ========================================================== */
 
   @media (max-width: 400px) {
     .fd-batch-card,

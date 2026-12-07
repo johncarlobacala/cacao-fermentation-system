@@ -5,6 +5,10 @@ import { createClient } from "@/lib/supabase/client";
 import { SimpleLineChart } from "@/components/ui/SimpleLineChart";
 import Link from "next/link";
 
+/* =========================
+   TYPES
+========================= */
+
 type BatchOption = {
   id: string;
   batch_code: string;
@@ -19,7 +23,32 @@ type Reading = {
   recorded_at: string;
 };
 
+/* =========================
+   SETTINGS
+========================= */
+
 const PANEL_COUNT = 8;
+const MAX_READINGS = 200;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const POLL_MS = 10_000; // backup refresh for readings
+const BATCH_POLL_MS = 30_000; // backup refresh for batch list
+const ONLINE_WINDOW_MS = 5 * 60 * 1000; // sensor online = reading within 5 min
+
+function timeAgo(iso: string) {
+  const mins = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} hr ago`;
+
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+/* =========================
+   MAIN OVERVIEW PAGE
+========================= */
 
 export default function Page() {
   const supabase = useMemo(() => createClient(), []);
@@ -31,11 +60,15 @@ export default function Page() {
     Array(PANEL_COUNT).fill("")
   );
 
+  /* =========================
+     LOAD ONGOING BATCHES
+  ========================= */
+
   useEffect(() => {
     let mounted = true;
 
-    async function loadBatches() {
-      setLoading(true);
+    async function loadBatches(initial = false) {
+      if (initial) setLoading(true);
 
       const { data, error } = await supabase
         .from("fermentation_batches")
@@ -46,10 +79,8 @@ export default function Page() {
       if (!mounted) return;
 
       if (error) {
-        console.error("Error loading fermentation batches:", error);
-        setBatches([]);
-        setSelections(Array(PANEL_COUNT).fill(""));
-        setLoading(false);
+        console.error("Error loading batches:", error);
+        if (initial) setLoading(false);
         return;
       }
 
@@ -57,49 +88,85 @@ export default function Page() {
 
       setBatches(list);
 
-      // Automatically assign unique batches to the first available panels.
-      setSelections(
-        Array.from(
-          { length: PANEL_COUNT },
-          (_, index) => list[index]?.id ?? ""
-        )
-      );
+      // Keep existing selections when possible.
+      // Automatically fill empty panels with available batches.
+      setSelections((previous) => {
+        const validIds = new Set(list.map((batch) => batch.id));
+        const next = [...previous];
+        const used = new Set<string>();
 
-      setLoading(false);
+        for (let i = 0; i < PANEL_COUNT; i++) {
+          if (!next[i] || !validIds.has(next[i]) || used.has(next[i])) {
+            next[i] = "";
+          } else {
+            used.add(next[i]);
+          }
+        }
+
+        for (let i = 0; i < PANEL_COUNT; i++) {
+          if (!next[i]) {
+            const available = list.find((batch) => !used.has(batch.id));
+
+            if (available) {
+              next[i] = available.id;
+              used.add(available.id);
+            }
+          }
+        }
+
+        return next;
+      });
+
+      if (initial) setLoading(false);
     }
 
-    loadBatches();
+    loadBatches(true);
+
+    // Realtime: detect newly created, completed, or updated batches.
+    const channel = supabase
+      .channel("overview-batches-realtime")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "fermentation_batches" },
+        () => {
+          loadBatches();
+        }
+      )
+      .subscribe((status, error) => {
+        console.log("Overview batch realtime:", status);
+        if (error) console.error("Batch realtime error:", error);
+      });
+
+    // Backup refresh in case realtime disconnects.
+    const pollId = setInterval(() => loadBatches(), BATCH_POLL_MS);
 
     return () => {
       mounted = false;
+      clearInterval(pollId);
+      supabase.removeChannel(channel);
     };
   }, [supabase]);
 
+  /* =========================
+     UPDATE PANEL SELECTION
+  ========================= */
+
   function updateSelection(index: number, batchId: string) {
-    setSelections((prev) => {
-      const next = [...prev];
+    setSelections((previous) => {
+      const next = [...previous];
       next[index] = batchId;
       return next;
     });
   }
 
+  /* =========================
+     PAGE UI
+  ========================= */
+
   return (
     <div>
-      {/* PAGE HEADER */}
-      <div
-        style={{
-          marginBottom: 20,
-        }}
-      >
-        <h1
-          style={{
-            margin: 0,
-            fontSize: 28,
-            fontWeight: 700,
-          }}
-        >
-          Overview
-        </h1>
+      <div style={{ marginBottom: 20 }}>
+        <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700 }}>Overview</h1>
 
         <p
           style={{
@@ -112,7 +179,6 @@ export default function Page() {
         </p>
       </div>
 
-      {/* LOADING */}
       {loading ? (
         <div
           className="card"
@@ -127,7 +193,6 @@ export default function Page() {
           Loading batches...
         </div>
       ) : batches.length === 0 ? (
-        /* NO BATCHES */
         <div
           className="card"
           style={{
@@ -141,7 +206,6 @@ export default function Page() {
           No ongoing batches to monitor.
         </div>
       ) : (
-        /* 8 PANELS */
         <div
           className="overview-batch-grid"
           style={{
@@ -152,23 +216,18 @@ export default function Page() {
           }}
         >
           {selections.map((selectedId, index) => {
-            // Batches already selected by other panels
             const takenByOthers = selections.filter(
               (_, panelIndex) => panelIndex !== index
             );
 
-            // Only show batches that are not already selected
-            // by another panel.
             const availableOptions = batches.filter(
               (batch) =>
-                !takenByOthers.includes(batch.id) ||
-                batch.id === selectedId
+                !takenByOthers.includes(batch.id) || batch.id === selectedId
             );
 
             return (
               <BatchPanel
                 key={index}
-                allBatches={batches}
                 availableOptions={availableOptions}
                 selectedBatch={selectedId}
                 onChange={(id) => updateSelection(index, id)}
@@ -179,7 +238,6 @@ export default function Page() {
         </div>
       )}
 
-      {/* RESPONSIVE GRID */}
       <style jsx>{`
         @media (max-width: 1200px) {
           .overview-batch-grid {
@@ -203,14 +261,16 @@ export default function Page() {
   );
 }
 
+/* =========================
+   BATCH PANEL
+========================= */
+
 function BatchPanel({
-  allBatches,
   availableOptions,
   selectedBatch,
   onChange,
   supabase,
 }: {
-  allBatches: BatchOption[];
   availableOptions: BatchOption[];
   selectedBatch: string;
   onChange: (id: string) => void;
@@ -219,143 +279,181 @@ function BatchPanel({
   const [readings, setReadings] = useState<Reading[]>([]);
   const [loading, setLoading] = useState(true);
 
+  // Re-render every 30s so "online/offline" and "x min ago" stay fresh.
+  const [, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  /* =========================
+     LOAD + REALTIME + POLLING
+  ========================= */
+
   useEffect(() => {
     let mounted = true;
 
+    if (!selectedBatch) {
+      setReadings([]);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    setReadings([]);
+
+    // Newest 200 readings in the last 24h, shown oldest -> newest.
     async function loadReadings() {
-      if (!selectedBatch) {
-        setReadings([]);
-        setLoading(false);
-        return;
-      }
-
-      setLoading(true);
-
       const { data, error } = await supabase
         .from("sensor_readings")
-        .select(
-          "id, temperature, ph, humidity, recorded_at"
-        )
+        .select("id, temperature, ph, humidity, recorded_at")
         .eq("batch_id", selectedBatch)
-        .gte(
-          "recorded_at",
-          new Date(
-            Date.now() - 24 * 60 * 60 * 1000
-          ).toISOString()
-        )
-        .order("recorded_at", {
-          ascending: true,
-        })
-        .limit(200);
+        .gte("recorded_at", new Date(Date.now() - DAY_MS).toISOString())
+        .order("recorded_at", { ascending: false })
+        .limit(MAX_READINGS);
 
       if (!mounted) return;
 
       if (error) {
         console.error(
-          "Error loading sensor readings:",
+          `Error loading readings for batch ${selectedBatch}:`,
           error
         );
-
-        setReadings([]);
         setLoading(false);
         return;
       }
 
-      setReadings(data ?? []);
+      setReadings(((data as Reading[]) ?? []).reverse());
       setLoading(false);
     }
 
     loadReadings();
 
+    // Realtime: append each new reading instantly (no refetch needed).
+    const channel = supabase
+      .channel(`sensor-readings-${selectedBatch}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "sensor_readings",
+          filter: `batch_id=eq.${selectedBatch}`,
+        },
+        (payload) => {
+          const row = payload.new as Reading;
+
+          setReadings((prev) => {
+            const cutoff = Date.now() - DAY_MS;
+
+            return [...prev.filter((r) => r.id !== row.id), row]
+              .filter((r) => new Date(r.recorded_at).getTime() >= cutoff)
+              .sort(
+                (a, b) =>
+                  new Date(a.recorded_at).getTime() -
+                  new Date(b.recorded_at).getTime()
+              )
+              .slice(-MAX_READINGS);
+          });
+        }
+      )
+      .subscribe((status, error) => {
+        console.log(`Sensor realtime [${selectedBatch}]:`, status);
+        if (error) console.error("Sensor realtime error:", error);
+      });
+
+    // Backup refresh in case realtime disconnects or the tab was asleep.
+    const pollId = setInterval(loadReadings, POLL_MS);
+
+    const onVisible = () => {
+      if (document.visibilityState === "visible") loadReadings();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
     return () => {
       mounted = false;
+      clearInterval(pollId);
+      document.removeEventListener("visibilitychange", onVisible);
+      supabase.removeChannel(channel);
     };
   }, [selectedBatch, supabase]);
 
   /* =========================
      TEMPERATURE CHART DATA
-     ========================= */
+  ========================= */
 
   const tempPoints = readings
     .filter((reading) => reading.temperature !== null)
     .map((reading) => ({
-      label: new Date(
-        reading.recorded_at
-      ).toLocaleTimeString([], {
+      label: new Date(reading.recorded_at).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       }),
-
       value: Number(reading.temperature),
     }));
 
   /* =========================
-     LATEST READING
-     ========================= */
+     LATEST VALUES
+     Uses the newest NON-NULL value for each sensor type.
+  ========================= */
 
-  const latest =
-    readings.length > 0
-      ? readings[readings.length - 1]
-      : null;
+  const latestOf = (key: "temperature" | "ph" | "humidity") =>
+    [...readings].reverse().find((r) => r[key] != null)?.[key] ?? null;
 
-  const latestTemp =
-    latest?.temperature != null
-      ? `${Number(latest.temperature).toFixed(1)}°C`
-      : "—";
+  const t = latestOf("temperature");
+  const p = latestOf("ph");
+  const h = latestOf("humidity");
 
-  const latestPh =
-    latest?.ph != null
-      ? Number(latest.ph).toFixed(2)
-      : "—";
+  const latestTemp = t != null ? `${Number(t).toFixed(1)}°C` : "—";
+  const latestPh = p != null ? Number(p).toFixed(2) : "—";
+  const latestHumidity = h != null ? `${Number(h).toFixed(1)}%` : "—";
 
-  const latestHumidity =
-    latest?.humidity != null
-      ? `${Number(latest.humidity).toFixed(1)}%`
-      : "—";
+  const lastReading =
+    readings.length > 0 ? readings[readings.length - 1] : null;
+
+  const online = lastReading
+    ? Date.now() - new Date(lastReading.recorded_at).getTime() <=
+      ONLINE_WINDOW_MS
+    : false;
 
   /* =========================
-     BATCH NAME
-     ========================= */
-
-  const selectedBatchInfo = allBatches.find(
-    (batch) => batch.id === selectedBatch
-  );
+     UI
+  ========================= */
 
   return (
     <div
       className="card"
       style={{
-        minHeight: 248,
-        height: 248,
+        minHeight: 270,
+        height: 270,
         boxSizing: "border-box",
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
       }}
     >
-     <select
-  className="text-input"
-  value={selectedBatch}
-  onChange={(event) => onChange(event.target.value)}
-  style={{
-    marginBottom: 12,
-    width: "100%",
-    textAlign: "center",
-    textAlignLast: "center",
-    flexShrink: 0,
-    cursor: "pointer",
-  }}
->
-  <option value="">None</option>
+      <select
+        className="text-input"
+        value={selectedBatch}
+        onChange={(event) => onChange(event.target.value)}
+        style={{
+          marginBottom: 8,
+          width: "100%",
+          textAlign: "center",
+          textAlignLast: "center",
+          flexShrink: 0,
+          cursor: "pointer",
+        }}
+      >
+        <option value="">None</option>
 
-  {availableOptions.map((batch) => (
-    <option key={batch.id} value={batch.id}>
-      {batch.batch_code}
-    </option>
-  ))}
-</select>
-
-      {/* EMPTY PANEL */}
+        {availableOptions.map((batch) => (
+          <option key={batch.id} value={batch.id}>
+            {batch.batch_code}
+          </option>
+        ))}
+      </select>
 
       {!selectedBatch ? (
         <div
@@ -368,8 +466,6 @@ function BatchPanel({
           No batch selected.
         </div>
       ) : loading ? (
-        /* LOADING PANEL */
-
         <div
           style={{
             color: "var(--color-text-muted)",
@@ -377,138 +473,132 @@ function BatchPanel({
             flex: 1,
           }}
         >
-          Loading...
+          Loading sensor readings...
         </div>
       ) : (
-        /* BATCH DATA */
-
         <>
-          {/* SENSOR VALUES */}
+          {/* SENSOR STATUS */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              marginBottom: 8,
+              fontSize: 12,
+              color: "var(--color-text-muted)",
+              flexShrink: 0,
+            }}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: online ? "#22c55e" : "#94a3b8",
+                display: "inline-block",
+              }}
+            />
+            <span>
+              {lastReading
+                ? `${online ? "Live" : "Offline"} · ${timeAgo(
+                    lastReading.recorded_at
+                  )}`
+                : "No readings yet"}
+            </span>
+          </div>
 
+          {/* SENSOR VALUES */}
           <div
             style={{
               display: "grid",
-              gridTemplateColumns:
-                "1fr 1fr 1fr",
+              gridTemplateColumns: "1fr 1fr 1fr",
               gap: 8,
               marginBottom: 10,
               fontSize: 13,
               flexShrink: 0,
             }}
           >
-            {/* TEMPERATURE */}
-
             <div>
               <div
-                style={{
-                  color:
-                    "var(--color-text-muted)",
-                  marginBottom: 3,
-                }}
+                style={{ color: "var(--color-text-muted)", marginBottom: 3 }}
               >
                 Temp
               </div>
-
-              <div
-                style={{
-                  fontWeight: 600,
-                }}
-              >
-                {latestTemp}
-              </div>
+              <div style={{ fontWeight: 600 }}>{latestTemp}</div>
             </div>
-
-            {/* PH */}
 
             <div>
               <div
-                style={{
-                  color:
-                    "var(--color-text-muted)",
-                  marginBottom: 3,
-                }}
+                style={{ color: "var(--color-text-muted)", marginBottom: 3 }}
               >
                 pH
               </div>
-
-              <div
-                style={{
-                  fontWeight: 600,
-                }}
-              >
-                {latestPh}
-              </div>
+              <div style={{ fontWeight: 600 }}>{latestPh}</div>
             </div>
-
-            {/* HUMIDITY */}
 
             <div>
               <div
-                style={{
-                  color:
-                    "var(--color-text-muted)",
-                  marginBottom: 3,
-                }}
+                style={{ color: "var(--color-text-muted)", marginBottom: 3 }}
               >
                 Humidity
               </div>
-
-              <div
-                style={{
-                  fontWeight: 600,
-                }}
-              >
-                {latestHumidity}
-              </div>
+              <div style={{ fontWeight: 600 }}>{latestHumidity}</div>
             </div>
           </div>
 
           {/* TEMPERATURE CHART */}
-
-          <div
-            style={{
-              flexShrink: 0,
-              height: 70,
-            }}
-          >
-            <SimpleLineChart
-              points={tempPoints}
-              height={70}
-              color="#e0973b"
-            />
+          <div style={{ flexShrink: 0, height: 70 }}>
+            {tempPoints.length > 0 ? (
+              <SimpleLineChart
+                points={tempPoints}
+                height={70}
+                color="#e0973b"
+              />
+            ) : (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: "var(--color-text-muted)",
+                  paddingTop: 20,
+                  textAlign: "center",
+                }}
+              >
+                No temperature readings yet.
+              </div>
+            )}
           </div>
 
           {/* VIEW FULL DETAIL */}
-
           <div
-  style={{
-    display: "flex",
-    justifyContent: "center",
-    marginTop: 12,
-    flexShrink: 0,
-  }}
->
-  <Link
-    href={`/admin/monitoring/temperature?batch=${selectedBatch}`}
-    style={{
-      display: "inline-flex",
-      alignItems: "center",
-      justifyContent: "center",
-      gap: 6,
-      padding: "8px 16px",
-      borderRadius: 8,
-      background: "rgba(109, 40, 217, 0.08)",
-      color: "var(--color-primary, #6d28d9)",
-      fontSize: 13,
-      fontWeight: 500,
-      textDecoration: "none",
-      transition: "all 0.2s ease",
-    }}
-  >
-    View full detail
-    <span style={{ fontSize: 14 }}>→</span>
-  </Link>
-</div>
+            style={{
+              display: "flex",
+              justifyContent: "center",
+              marginTop: 12,
+              flexShrink: 0,
+            }}
+          >
+            <Link
+              href={`/admin/monitoring/temperature?batch=${selectedBatch}`}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
+                padding: "8px 16px",
+                borderRadius: 8,
+                background: "rgba(109, 40, 217, 0.08)",
+                color: "var(--color-primary, #6d28d9)",
+                fontSize: 13,
+                fontWeight: 500,
+                textDecoration: "none",
+                transition: "all 0.2s ease",
+              }}
+            >
+              View full detail
+              <span style={{ fontSize: 14 }}>→</span>
+            </Link>
+          </div>
         </>
       )}
     </div>

@@ -7,6 +7,7 @@ import { createClient } from "@/lib/supabase/client";
 
 // Kung wala nag-send ug data ang sensor sulod ani nga minutes, "Offline" na siya.
 const OFFLINE_THRESHOLD_MINUTES = 5;
+const POLL_MS = 15_000; // backup refresh
 
 /* ---------- Types ---------- */
 
@@ -45,14 +46,14 @@ export default function Page() {
   const [batches, setBatches] = useState<BatchOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
-  const [now, setNow] = useState(Date.now()); // ticks to re-evaluate freshness without refetch
+  const [, setNow] = useState(Date.now()); // ticks to re-evaluate freshness without refetch
 
   /* ---- Load sensors + batches ---- */
 
-  async function loadData() {
-    setLoading(true);
-    setErrorMsg(null);
+  async function loadData(initial = false) {
+    if (initial) setLoading(true);
 
     const [sensorsRes, batchesRes] = await Promise.all([
       supabase
@@ -65,26 +66,82 @@ export default function Page() {
         .order("batch_code", { ascending: true }),
     ]);
 
-    if (sensorsRes.error) setErrorMsg(sensorsRes.error.message);
-    else setSensors(sensorsRes.data as Sensor[]);
+    if (sensorsRes.error) {
+      setErrorMsg(sensorsRes.error.message);
+    } else {
+      setSensors(sensorsRes.data as Sensor[]);
+    }
 
-    if (batchesRes.error) setErrorMsg((prev) => prev ?? batchesRes.error.message);
-    else setBatches(batchesRes.data as BatchOption[]);
+    if (batchesRes.error) {
+      setErrorMsg((prev) => prev ?? batchesRes.error.message);
+    } else {
+      setBatches(batchesRes.data as BatchOption[]);
+    }
 
-    setLoading(false);
+    if (initial) setLoading(false);
   }
 
   useEffect(() => {
-    loadData();
+    loadData(true);
 
-    // Re-fetch latest readings every 30s so "Last reading" & status stay fresh
-    const fetchInterval = setInterval(loadData, 30_000);
-    // Re-evaluate online/offline every 5s even between fetches (in case data goes stale)
+    // Backup refresh in case realtime disconnects.
+    const fetchInterval = setInterval(() => loadData(), POLL_MS);
+
+    // Re-evaluate online/offline every 5s even between fetches.
     const tickInterval = setInterval(() => setNow(Date.now()), 5_000);
+
+    // Realtime: sensors table changes + every new reading.
+    const channel = supabase
+      .channel("admin-sensors-page")
+
+      // Sensor added / assigned / status updated
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "sensors" },
+        () => {
+          loadData();
+        }
+      )
+
+      // New reading: bump that sensor's "Last reading" instantly.
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "sensor_readings" },
+        (payload) => {
+          const row = payload.new as {
+            sensor_id: string | null;
+            recorded_at: string;
+          };
+
+          if (!row.sensor_id) return;
+
+          setSensors((prev) =>
+            prev.map((s) =>
+              s.id === row.sensor_id
+                ? { ...s, last_reading_at: row.recorded_at }
+                : s
+            )
+          );
+        }
+      )
+
+      // New / completed batches update the dropdown list.
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "fermentation_batches" },
+        () => {
+          loadData();
+        }
+      )
+
+      .subscribe((status) => {
+        console.log("Sensors realtime:", status);
+      });
 
     return () => {
       clearInterval(fetchInterval);
       clearInterval(tickInterval);
+      supabase.removeChannel(channel);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -94,6 +151,7 @@ export default function Page() {
   async function handleBatchChange(sensor: Sensor, newBatchId: string) {
     setSavingId(sensor.id);
     setErrorMsg(null);
+    setSuccessMsg(null);
 
     const { error } = await supabase
       .from("sensors")
@@ -106,6 +164,14 @@ export default function Page() {
       setErrorMsg(error.message);
       return;
     }
+
+    const batchCode = batches.find((b) => b.id === newBatchId)?.batch_code;
+
+    setSuccessMsg(
+      newBatchId
+        ? `Sensor assigned to ${batchCode}. New readings will appear under this batch.`
+        : "Sensor unassigned."
+    );
 
     await loadData();
   }
@@ -123,6 +189,7 @@ export default function Page() {
 
       <div className="card">
         {errorMsg && <div className="sn-error">{errorMsg}</div>}
+        {successMsg && <div className="sn-success">{successMsg}</div>}
 
         {loading ? (
           <div className="sn-empty">Loading sensors...</div>
@@ -205,6 +272,16 @@ export default function Page() {
           background: #fef2f2;
           color: #b91c1c;
           border: 1px solid #fbd5d5;
+          padding: 10px 14px;
+          border-radius: 10px;
+          font-size: 13px;
+          margin-bottom: 16px;
+        }
+
+        .sn-success {
+          background: #eafaf0;
+          color: #15803d;
+          border: 1px solid #c7ecd5;
           padding: 10px 14px;
           border-radius: 10px;
           font-size: 13px;

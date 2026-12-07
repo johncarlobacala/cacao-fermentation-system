@@ -7,7 +7,12 @@ import { createClient } from "@/lib/supabase/client";
 
 const DEFAULT_TOTAL_DAYS = 7;
 
-const SIZE_OPTIONS = [10, 20, 50, 100, 150];
+const SIZE_OPTIONS = [
+  10, 20, 30, 40, 50,
+  60, 70, 80, 90, 100,
+  110, 120, 130, 140, 150,
+  160, 170, 180, 190, 200
+];
 const VARIETY_OPTIONS = ["Forastero", "Trinitario", "Criollo"];
 const METHOD_OPTIONS = ["Wooden Box", "Heap", "Basket"];
 
