@@ -27,14 +27,16 @@ function TemperatureContent() {
   const batchFromUrl = searchParams.get("batch");
 
   const [batches, setBatches] = useState<BatchOption[]>([]);
-  const [selectedBatch, setSelectedBatch] = useState<string>("");
+  const [selectedBatch, setSelectedBatch] = useState("");
   const [readings, setReadings] = useState<Reading[]>([]);
+  const [historyReadings, setHistoryReadings] = useState<Reading[]>([]);
   const [heatingStatus, setHeatingStatus] = useState("OFF");
+
   const [loading, setLoading] = useState(true);
   const [loadingReadings, setLoadingReadings] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  /* ---- Load ongoing batches for the selector ---- */
+  // Load ALL batches, including ongoing and completed batches.
   useEffect(() => {
     let cancelled = false;
 
@@ -45,41 +47,39 @@ function TemperatureContent() {
       const { data, error } = await supabase
         .from("fermentation_batches")
         .select("id, batch_code, status")
-        .eq("status", "ongoing")
         .order("batch_code", { ascending: true });
 
       if (cancelled) return;
 
       if (error) {
         setErrorMsg(error.message);
+        setBatches([]);
+        setSelectedBatch("");
       } else {
-        setBatches(data ?? []);
+        const batchList = data ?? [];
+        setBatches(batchList);
 
-        if (data && data.length > 0) {
-          const urlExists = data.find(
-            (b) => b.id === batchFromUrl
+        if (batchList.length > 0) {
+          const urlBatch = batchList.find(
+            (batch) => batch.id === batchFromUrl
           );
 
-          if (urlExists) {
-            setSelectedBatch(batchFromUrl!);
-            localStorage.setItem("selectedBatch", batchFromUrl!);
-          } else {
-            const savedBatch = localStorage.getItem("selectedBatch");
+          const savedBatchId = localStorage.getItem("selectedBatch");
 
-            const savedExists = data.find(
-              (b) => b.id === savedBatch
-            );
+          const savedBatch = batchList.find(
+            (batch) => batch.id === savedBatchId
+          );
 
-            if (savedExists) {
-              setSelectedBatch(savedBatch!);
-            } else {
-              setSelectedBatch(data[0].id);
-              localStorage.setItem("selectedBatch", data[0].id);
-            }
-          }
+          const initialBatch =
+            urlBatch ?? savedBatch ?? batchList[0];
+
+          setSelectedBatch(initialBatch.id);
+          localStorage.setItem("selectedBatch", initialBatch.id);
         } else {
           setSelectedBatch("");
           setReadings([]);
+          setHistoryReadings([]);
+          setHeatingStatus("OFF");
         }
       }
 
@@ -91,15 +91,15 @@ function TemperatureContent() {
     return () => {
       cancelled = true;
     };
+  }, [supabase, batchFromUrl]);
 
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  /* ---- Load readings whenever selected batch changes ---- */
+  // Load selected batch's readings and history.
   useEffect(() => {
     if (!selectedBatch) {
       setReadings([]);
+      setHistoryReadings([]);
       setHeatingStatus("OFF");
+      setLoadingReadings(false);
       return;
     }
 
@@ -109,45 +109,74 @@ function TemperatureContent() {
       setLoadingReadings(true);
       setErrorMsg(null);
 
-      const { data, error } = await supabase
+      // Clear previous batch data while the new batch is loading.
+      setReadings([]);
+      setHistoryReadings([]);
+      setHeatingStatus("OFF");
+
+      const last24Hours = new Date(
+        Date.now() - 24 * 60 * 60 * 1000
+      ).toISOString();
+
+      // Fetch chart readings from the last 24 hours.
+      const { data: chartData, error: chartError } = await supabase
         .from("sensor_readings")
         .select("id, temperature, ph, humidity, recorded_at")
         .eq("batch_id", selectedBatch)
-        .gte(
-          "recorded_at",
-          new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-        )
+        .gte("recorded_at", last24Hours)
         .order("recorded_at", { ascending: true })
         .limit(200);
 
       if (cancelled) return;
 
-      if (error) {
-        setErrorMsg(error.message);
-        setReadings([]);
-        setHeatingStatus("OFF");
+      if (chartError) {
+        setErrorMsg(chartError.message);
+        setLoadingReadings(false);
+        return;
+      }
+
+      setReadings(chartData ?? []);
+
+      // Fetch historical readings for the selected batch.
+      // This is separate from the 24-hour chart query.
+      const { data: historyData, error: historyError } = await supabase
+        .from("sensor_readings")
+        .select("id, temperature, ph, humidity, recorded_at")
+        .eq("batch_id", selectedBatch)
+        .order("recorded_at", { ascending: false })
+        .limit(1000);
+
+      if (cancelled) return;
+
+      if (historyError) {
+        setErrorMsg(historyError.message);
+        setHistoryReadings([]);
       } else {
-        setReadings(data ?? []);
+        setHistoryReadings(historyData ?? []);
+      }
 
-        const { data: actuatorData, error: actuatorError } =
-          await supabase
-            .from("actuator_logs")
-            .select("action")
-            .eq("batch_id", selectedBatch)
-            .order("activated_at", { ascending: false })
-            .limit(1);
+      // Get the latest heating status for this batch.
+      const { data: actuatorData, error: actuatorError } =
+        await supabase
+          .from("actuator_logs")
+          .select("action")
+          .eq("batch_id", selectedBatch)
+          .order("activated_at", { ascending: false })
+          .limit(1);
 
-        if (cancelled) return;
+      if (cancelled) return;
 
-        if (actuatorError) {
-          console.error("Actuator log error:", actuatorError.message);
-        }
+      if (actuatorError) {
+        console.error(
+          "Actuator log error:",
+          actuatorError.message
+        );
+      }
 
-        if (actuatorData && actuatorData.length > 0) {
-          setHeatingStatus(actuatorData[0].action);
-        } else {
-          setHeatingStatus("OFF");
-        }
+      if (actuatorData && actuatorData.length > 0) {
+        setHeatingStatus(actuatorData[0].action);
+      } else {
+        setHeatingStatus("OFF");
       }
 
       setLoadingReadings(false);
@@ -160,47 +189,81 @@ function TemperatureContent() {
     };
   }, [selectedBatch, supabase]);
 
-  /* ---- Supabase Realtime: Listen for new sensor readings ---- */
+  // Realtime: Listen only to the currently selected batch.
   useEffect(() => {
     if (!selectedBatch) return;
 
+    const activeBatch = selectedBatch;
+
     const channel = supabase
-      .channel(`sensor-readings-${selectedBatch}`)
+      .channel(`sensor-readings-${activeBatch}`)
       .on(
         "postgres_changes",
         {
           event: "INSERT",
           schema: "public",
           table: "sensor_readings",
-          filter: `batch_id=eq.${selectedBatch}`,
+          filter: `batch_id=eq.${activeBatch}`,
         },
         (payload) => {
           const newReading = payload.new as Reading;
 
-          setReadings((previousReadings) => {
-            // Prevent duplicate readings
-            const withoutDuplicate = previousReadings.filter(
-              (reading) => reading.id !== newReading.id
+          // Update the chart readings.
+          setReadings((previous) => {
+            const exists = previous.some(
+              (reading) => reading.id === newReading.id
             );
 
-            // Add new reading in chronological order
-            return [...withoutDuplicate, newReading]
-              .sort(
-                (a, b) =>
-                  new Date(a.recorded_at).getTime() -
-                  new Date(b.recorded_at).getTime()
+            if (exists) return previous;
+
+            const updated = [...previous, newReading].sort(
+              (a, b) =>
+                new Date(a.recorded_at).getTime() -
+                new Date(b.recorded_at).getTime()
+            );
+
+            const last24Hours = Date.now() - 24 * 60 * 60 * 1000;
+
+            return updated
+              .filter(
+                (reading) =>
+                  new Date(reading.recorded_at).getTime() >=
+                  last24Hours
               )
               .slice(-200);
+          });
+
+          // Update the history of the selected batch.
+          setHistoryReadings((previous) => {
+            const exists = previous.some(
+              (reading) => reading.id === newReading.id
+            );
+
+            if (exists) return previous;
+
+            return [newReading, ...previous]
+              .sort(
+                (a, b) =>
+                  new Date(b.recorded_at).getTime() -
+                  new Date(a.recorded_at).getTime()
+              )
+              .slice(0, 1000);
           });
         }
       )
       .subscribe((status, err) => {
         if (status === "SUBSCRIBED") {
-          console.log("Realtime connected: sensor_readings");
+          console.log(
+            `Realtime connected for batch: ${activeBatch}`
+          );
         }
 
         if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-          console.error("Realtime subscription error:", status, err);
+          console.error(
+            "Realtime subscription error:",
+            status,
+            err
+          );
         }
       });
 
@@ -209,32 +272,48 @@ function TemperatureContent() {
     };
   }, [selectedBatch, supabase]);
 
-  /* ---- Chart data ---- */
+  // Selected batch information.
+  const selectedBatchInfo = batches.find(
+    (batch) => batch.id === selectedBatch
+  );
+
+  // Temperature chart data.
   const tempChartPoints = readings
-    .filter((r) => r.temperature !== null)
-    .map((r) => ({
-      label: new Date(r.recorded_at).toLocaleTimeString([], {
+    .filter((reading) => reading.temperature !== null)
+    .map((reading) => ({
+      label: new Date(reading.recorded_at).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       }),
-      value: Number(r.temperature),
+      value: Number(reading.temperature),
     }));
 
+  // pH chart data.
   const phChartPoints = readings
-    .filter((r) => r.ph !== null)
-    .map((r) => ({
-      label: new Date(r.recorded_at).toLocaleTimeString([], {
+    .filter((reading) => reading.ph !== null)
+    .map((reading) => ({
+      label: new Date(reading.recorded_at).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       }),
-      value: Number(r.ph),
+      value: Number(reading.ph),
     }));
 
-  /* ---- Latest sensor reading ---- */
-  const latest =
-    readings.length > 0
-      ? readings[readings.length - 1]
-      : null;
+  // Humidity chart data.
+  const humidityChartPoints = readings
+    .filter((reading) => reading.humidity !== null)
+    .map((reading) => ({
+      label: new Date(reading.recorded_at).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      value: Number(reading.humidity),
+    }));
+
+  // Latest sensor reading for the selected batch.
+  const latest = readings.length > 0
+    ? readings[readings.length - 1]
+    : null;
 
   const latestTemp =
     latest?.temperature != null
@@ -253,41 +332,32 @@ function TemperatureContent() {
 
   return (
     <div>
+      {/* Page Header */}
       <div className="page-header">
         <div>
           <h1>Sensor Readings</h1>
 
           <div className="page-subtitle">
-            View live sensor readings and historical
-            data per fermentation batch.
+            View live sensor readings and historical data
+            per fermentation batch.
           </div>
         </div>
       </div>
 
-      <div
-        className="card"
-        style={{ marginBottom: 20 }}
-      >
+      {/* Batch Selector */}
+      <div className="card" style={{ marginBottom: 20 }}>
         <div className="temp-batch-select">
           <label className="temp-field-label">
-            Select batch
+            Select fermentation batch
           </label>
 
           {loading ? (
-            <div
-              style={{
-                color: "var(--color-text-muted)",
-              }}
-            >
+            <div style={{ color: "var(--color-text-muted)" }}>
               Loading batches...
             </div>
           ) : batches.length === 0 ? (
-            <div
-              style={{
-                color: "var(--color-text-muted)",
-              }}
-            >
-              No ongoing batches to monitor.
+            <div style={{ color: "var(--color-text-muted)" }}>
+              No fermentation batches available.
             </div>
           ) : (
             <select
@@ -297,14 +367,13 @@ function TemperatureContent() {
                 const value = e.target.value;
 
                 setSelectedBatch(value);
-
                 localStorage.setItem("selectedBatch", value);
               }}
-              style={{ maxWidth: 320 }}
+              style={{ maxWidth: 360 }}
             >
-              {batches.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.batch_code}
+              {batches.map((batch) => (
+                <option key={batch.id} value={batch.id}>
+                  {batch.batch_code} — {batch.status}
                 </option>
               ))}
             </select>
@@ -312,6 +381,7 @@ function TemperatureContent() {
         </div>
       </div>
 
+      {/* Error Message */}
       {errorMsg && (
         <div
           className="form-error"
@@ -323,43 +393,60 @@ function TemperatureContent() {
 
       {selectedBatch && (
         <>
+          {/* Selected Batch Information */}
+          <div
+            style={{
+              marginBottom: 16,
+              color: "var(--color-text-muted)",
+              fontSize: 13,
+            }}
+          >
+            Currently viewing:{" "}
+            <strong>
+              {selectedBatchInfo?.batch_code ?? "Selected batch"}
+            </strong>
+            {" "}({selectedBatchInfo?.status ?? "Unknown status"})
+          </div>
+
+          {/* Sensor Statistics */}
           <div
             className="stat-grid"
             style={{ marginBottom: 20 }}
           >
             <StatCard
               label="Current temperature"
-              value={latestTemp}
+              value={loadingReadings ? "..." : latestTemp}
               color="amber"
             />
 
             <StatCard
               label="Current pH"
-              value={latestPh}
+              value={loadingReadings ? "..." : latestPh}
               color="blue"
             />
 
             <StatCard
               label="Current humidity"
-              value={latestHumidity}
+              value={loadingReadings ? "..." : latestHumidity}
               color="green"
             />
 
             <StatCard
               label="Heating Element"
               value={
-                heatingStatus === "ON"
-                  ? "Active"
-                  : "Inactive"
+                loadingReadings
+                  ? "..."
+                  : heatingStatus === "ON"
+                    ? "Active"
+                    : "Inactive"
               }
               color={
-                heatingStatus === "ON"
-                  ? "amber"
-                  : "green"
+                heatingStatus === "ON" ? "amber" : "green"
               }
             />
           </div>
 
+          {/* Sensor Trend Graphs */}
           <div
             style={{
               display: "grid",
@@ -369,22 +456,14 @@ function TemperatureContent() {
               marginBottom: 20,
             }}
           >
+            {/* Temperature Graph */}
             <div className="card">
-              <h3
-                style={{
-                  marginBottom: 16,
-                  fontSize: 15,
-                }}
-              >
+              <h3 style={{ marginBottom: 16, fontSize: 15 }}>
                 Temperature trend — last 24 hours
               </h3>
 
               {loadingReadings ? (
-                <div
-                  style={{
-                    color: "var(--color-text-muted)",
-                  }}
-                >
+                <div style={{ color: "var(--color-text-muted)" }}>
                   Loading...
                 </div>
               ) : tempChartPoints.length > 0 ? (
@@ -396,27 +475,19 @@ function TemperatureContent() {
                     fontSize: 13.5,
                   }}
                 >
-                  No readings yet.
+                  No temperature readings yet.
                 </div>
               )}
             </div>
 
+            {/* pH Graph */}
             <div className="card">
-              <h3
-                style={{
-                  marginBottom: 16,
-                  fontSize: 15,
-                }}
-              >
+              <h3 style={{ marginBottom: 16, fontSize: 15 }}>
                 pH trend — last 24 hours
               </h3>
 
               {loadingReadings ? (
-                <div
-                  style={{
-                    color: "var(--color-text-muted)",
-                  }}
-                >
+                <div style={{ color: "var(--color-text-muted)" }}>
                   Loading...
                 </div>
               ) : phChartPoints.length > 0 ? (
@@ -428,36 +499,64 @@ function TemperatureContent() {
                     fontSize: 13.5,
                   }}
                 >
-                  No readings yet.
+                  No pH readings yet.
+                </div>
+              )}
+            </div>
+
+            {/* Humidity Graph */}
+            <div className="card">
+              <h3 style={{ marginBottom: 16, fontSize: 15 }}>
+                Humidity trend — last 24 hours
+              </h3>
+
+              {loadingReadings ? (
+                <div style={{ color: "var(--color-text-muted)" }}>
+                  Loading...
+                </div>
+              ) : humidityChartPoints.length > 0 ? (
+                <SimpleLineChart
+                  points={humidityChartPoints}
+                  minY={0}
+                  maxY={100}
+                  step={25}
+                  color="#16A34A"
+                />
+              ) : (
+                <div
+                  style={{
+                    color: "var(--color-text-muted)",
+                    fontSize: 13.5,
+                  }}
+                >
+                  No humidity readings yet.
                 </div>
               )}
             </div>
           </div>
 
+          {/* Reading History */}
           <div className="card">
-            <h3
-              style={{
-                marginBottom: 16,
-                fontSize: 15,
-              }}
-            >
-              Reading history
+            <h3 style={{ marginBottom: 16, fontSize: 15 }}>
+              Reading History — {selectedBatchInfo?.batch_code}
             </h3>
 
+            <div
+              style={{
+                color: "var(--color-text-muted)",
+                fontSize: 12,
+                marginBottom: 16,
+              }}
+            >
+              Historical sensor readings for this batch.
+            </div>
+
             {loadingReadings ? (
-              <div
-                style={{
-                  color: "var(--color-text-muted)",
-                }}
-              >
-                Loading...
+              <div style={{ color: "var(--color-text-muted)" }}>
+                Loading reading history...
               </div>
-            ) : readings.length === 0 ? (
-              <div
-                style={{
-                  color: "var(--color-text-muted)",
-                }}
-              >
+            ) : historyReadings.length === 0 ? (
+              <div style={{ color: "var(--color-text-muted)" }}>
                 No readings recorded for this batch yet.
               </div>
             ) : (
@@ -473,35 +572,47 @@ function TemperatureContent() {
                   </thead>
 
                   <tbody>
-                    {[...readings]
-                      .reverse()
-                      .map((r) => (
-                        <tr key={r.id}>
-                          <td data-label="Time">
-                            {new Date(r.recorded_at).toLocaleString()}
-                          </td>
+                    {historyReadings.map((reading) => (
+                      <tr key={reading.id}>
+                        <td data-label="Time">
+                          {new Date(
+                            reading.recorded_at
+                          ).toLocaleString()}
+                        </td>
 
-                          <td data-label="Temperature">
-                            {r.temperature != null
-                              ? `${Number(r.temperature).toFixed(1)}°C`
-                              : "—"}
-                          </td>
+                        <td data-label="Temperature">
+                          {reading.temperature != null
+                            ? `${Number(reading.temperature).toFixed(1)}°C`
+                            : "—"}
+                        </td>
 
-                          <td data-label="pH">
-                            {r.ph != null
-                              ? Number(r.ph).toFixed(2)
-                              : "—"}
-                          </td>
+                        <td data-label="pH">
+                          {reading.ph != null
+                            ? Number(reading.ph).toFixed(2)
+                            : "—"}
+                        </td>
 
-                          <td data-label="Humidity">
-                            {r.humidity != null
-                              ? `${Number(r.humidity).toFixed(1)}%`
-                              : "—"}
-                          </td>
-                        </tr>
-                      ))}
+                        <td data-label="Humidity">
+                          {reading.humidity != null
+                            ? `${Number(reading.humidity).toFixed(1)}%`
+                            : "—"}
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {!loadingReadings && historyReadings.length === 1000 && (
+              <div
+                style={{
+                  marginTop: 12,
+                  fontSize: 12,
+                  color: "var(--color-text-muted)",
+                }}
+              >
+                Showing the latest 1,000 records for this batch.
               </div>
             )}
           </div>
@@ -540,8 +651,7 @@ function TemperatureContent() {
 
           .data-table tr {
             margin-bottom: 12px;
-            border: 1px solid
-              var(--color-border, #e5e7eb);
+            border: 1px solid var(--color-border, #e5e7eb);
             border-radius: 12px;
             padding: 4px 0;
           }
@@ -551,8 +661,7 @@ function TemperatureContent() {
             justify-content: space-between;
             align-items: center;
             padding: 10px 16px;
-            border-bottom: 1px solid
-              var(--color-border, #f0f1f5);
+            border-bottom: 1px solid var(--color-border, #f0f1f5);
             white-space: normal;
             text-align: right;
           }
@@ -566,10 +675,7 @@ function TemperatureContent() {
             font-weight: 600;
             font-size: 11px;
             text-transform: uppercase;
-            color: var(
-              --color-text-muted,
-              #8b8fa3
-            );
+            color: var(--color-text-muted, #8b8fa3);
             text-align: left;
             margin-right: 12px;
           }

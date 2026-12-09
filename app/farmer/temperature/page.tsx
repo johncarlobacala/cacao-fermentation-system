@@ -105,7 +105,9 @@ export default function TemperatureMonitoringPage() {
   }, [batchId]);
 
   const latest = readings[readings.length - 1];
-  const inRange = latest ? latest.temperature >= 45 && latest.temperature <= 50 : null;
+  const inRange = latest
+  ? latest.temperature >= 40 && latest.temperature <= 45
+  : null;
 
   function toChartPoints(key: "temperature" | "ph" | "humidity") {
     return readings.map((r) => ({

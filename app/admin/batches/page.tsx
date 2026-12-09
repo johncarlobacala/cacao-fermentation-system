@@ -1,20 +1,31 @@
+
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
 
-/* ---------- Config ---------- */
+/* ---------- Configuration ---------- */
 
-const DEFAULT_TOTAL_DAYS = 7;
+const TIME_ZONE = "Asia/Manila";
+const HOURS_24 = 24 * 60 * 60 * 1000;
+
+const VARIETY_DURATIONS: Record<string, number> = {
+  Forastero: 7,
+  Trinitario: 6,
+  Criollo: 3,
+};
 
 const SIZE_OPTIONS = [
-  10, 20, 30, 40, 50,
-  60, 70, 80, 90, 100,
-  110, 120, 130, 140, 150,
-  160, 170, 180, 190, 200
+  10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+  110, 120, 130, 140, 150, 160, 170, 180, 190, 200,
 ];
+
 const VARIETY_OPTIONS = ["Forastero", "Trinitario", "Criollo"];
 const METHOD_OPTIONS = ["Wooden Box", "Heap", "Basket"];
+
+function getDurationDays(variety: string) {
+  return VARIETY_DURATIONS[variety] ?? 7;
+}
 
 /* ---------- Types ---------- */
 
@@ -38,6 +49,7 @@ type Batch = {
   variety: string;
   method: string;
   start_date: string;
+  started_at: string | null;
   status: string;
   completed_at: string | null;
   notes: string | null;
@@ -46,17 +58,103 @@ type Batch = {
   farms?: { name: string } | null;
 };
 
-const emptyFormState = {
-  farmer_id: "",
-  farm_id: "",
-  size_kg: String(SIZE_OPTIONS[0]),
-  variety: VARIETY_OPTIONS[0],
-  method: METHOD_OPTIONS[0],
-  start_date: new Date().toISOString().slice(0, 10),
-  notes: "",
+type FormState = {
+  farmer_id: string;
+  farm_id: string;
+  size_kg: string;
+  variety: string;
+  method: string;
+  start_date: string;
+  start_time: string;
+  notes: string;
 };
 
-type FormState = typeof emptyFormState;
+/* ---------- Date Helpers ---------- */
+
+function getManilaParts(date: Date) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+
+  const values: Record<string, string> = {};
+
+  parts.forEach((part) => {
+    if (part.type !== "literal") values[part.type] = part.value;
+  });
+
+  return {
+    date: `${values.year}-${values.month}-${values.day}`,
+    time: `${values.hour}:${values.minute}`,
+  };
+}
+
+function getManilaDateTime() {
+  return getManilaParts(new Date());
+}
+
+function toManilaISOString(date: string, time: string) {
+  if (!date || !time) {
+    throw new Error("Please select both start date and start time.");
+  }
+
+  const timestamp = new Date(`${date}T${time}:00+08:00`);
+
+  if (Number.isNaN(timestamp.getTime())) {
+    throw new Error("Invalid start date or time.");
+  }
+
+  return timestamp.toISOString();
+}
+
+function getManilaInputs(timestamp: string | null, fallbackDate?: string) {
+  if (!timestamp) {
+    const current = getManilaDateTime();
+
+    return {
+      date: fallbackDate?.slice(0, 10) || current.date,
+      time: "08:00",
+    };
+  }
+
+  const date = new Date(timestamp);
+
+  if (Number.isNaN(date.getTime())) return getManilaDateTime();
+
+  return getManilaParts(date);
+}
+
+function formatManilaDateTime(timestamp: string | null) {
+  if (!timestamp) return "Not set";
+
+  return new Intl.DateTimeFormat("en-PH", {
+    timeZone: TIME_ZONE,
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(timestamp));
+}
+
+/* ---------- Form Defaults ---------- */
+
+function createEmptyForm(): FormState {
+  const current = getManilaDateTime();
+
+  return {
+    farmer_id: "",
+    farm_id: "",
+    size_kg: String(SIZE_OPTIONS[0]),
+    variety: VARIETY_OPTIONS[0],
+    method: METHOD_OPTIONS[0],
+    start_date: current.date,
+    start_time: current.time,
+    notes: "",
+  };
+}
 
 /* ---------- Component ---------- */
 
@@ -69,28 +167,22 @@ export default function Page() {
 
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [search, setSearch] = useState("");
-
   const [statusTab, setStatusTab] = useState<
     "all" | "ongoing" | "completed"
   >("all");
 
-  /* ---------- Create modal ---------- */
-
   const [modalOpen, setModalOpen] = useState(false);
-  const [form, setForm] = useState<FormState>(emptyFormState);
-
-  /* ---------- Complete / Delete ---------- */
+  const [form, setForm] = useState<FormState>(createEmptyForm());
 
   const [completeTarget, setCompleteTarget] = useState<Batch | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Batch | null>(null);
 
-  /* ---------- Edit modal ---------- */
-
   const [editTarget, setEditTarget] = useState<Batch | null>(null);
-  const [editForm, setEditForm] = useState<FormState>(emptyFormState);
+  const [editForm, setEditForm] = useState<FormState>(createEmptyForm());
 
   /* ---------- Load Data ---------- */
 
@@ -101,9 +193,7 @@ export default function Page() {
     const [batchesRes, farmersRes, farmsRes] = await Promise.all([
       supabase
         .from("fermentation_batches")
-        .select(
-          "*, profiles:farmer_id(full_name), farms:farm_id(name)"
-        )
+        .select("*, profiles:farmer_id(full_name), farms:farm_id(name)")
         .order("created_at", { ascending: false }),
 
       supabase
@@ -121,19 +211,19 @@ export default function Page() {
     if (batchesRes.error) {
       setErrorMsg(batchesRes.error.message);
     } else {
-      setBatches(batchesRes.data as Batch[]);
+      setBatches((batchesRes.data ?? []) as Batch[]);
     }
 
     if (farmersRes.error) {
       setErrorMsg((prev) => prev ?? farmersRes.error.message);
     } else {
-      setFarmers(farmersRes.data as Farmer[]);
+      setFarmers((farmersRes.data ?? []) as Farmer[]);
     }
 
     if (farmsRes.error) {
       setErrorMsg((prev) => prev ?? farmsRes.error.message);
     } else {
-      setFarms(farmsRes.data as Farm[]);
+      setFarms((farmsRes.data ?? []) as Farm[]);
     }
 
     setLoading(false);
@@ -141,17 +231,16 @@ export default function Page() {
 
   useEffect(() => {
     loadData();
-
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /* ---------- Get assigned farm ---------- */
+  /* ---------- Assigned Farm ---------- */
 
   function getFarmForFarmer(farmerId: string) {
     return farms.find((farm) => farm.farmer_id === farmerId) ?? null;
   }
 
-  /* ---------- Filter batches ---------- */
+  /* ---------- Filter Batches ---------- */
 
   const filteredBatches = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -161,9 +250,7 @@ export default function Page() {
         return false;
       }
 
-      if (!q) {
-        return true;
-      }
+      if (!q) return true;
 
       const farmer = batch.profiles?.full_name ?? "";
       const farm = batch.farms?.name ?? "";
@@ -176,16 +263,120 @@ export default function Page() {
     });
   }, [batches, search, statusTab]);
 
-  /* =========================================================
-     CREATE BATCH
-  ========================================================= */
+  /* ---------- Sync Turning Schedules ---------- */
 
-  function openCreateModal() {
-    setForm({
-      ...emptyFormState,
-      start_date: new Date().toISOString().slice(0, 10),
+  async function syncTurningSchedules(
+    batchId: string,
+    startedAt: string,
+    variety: string
+  ) {
+    const start = new Date(startedAt);
+    const totalDays = getDurationDays(variety);
+
+    const { data: existing, error: loadError } = await supabase
+      .from("turning_schedules")
+      .select("id, turning_number, status")
+      .eq("batch_id", batchId);
+
+    if (loadError) {
+      throw new Error(
+        `Batch was saved, but schedules could not be loaded: ${loadError.message}`
+      );
+    }
+
+    const existingByNumber = new Map<
+      number,
+      { id: string; status: string }
+    >();
+
+    (existing ?? []).forEach((row) => {
+      existingByNumber.set(Number(row.turning_number), {
+        id: row.id,
+        status: row.status,
+      });
     });
 
+    const scheduledFor = (dayNumber: number) =>
+      new Date(start.getTime() + dayNumber * HOURS_24).toISOString();
+
+    // Update existing pending schedules within the selected duration.
+    for (const [dayNumber, row] of existingByNumber) {
+      if (row.status === "completed") continue;
+
+      if (dayNumber <= totalDays) {
+        const { error: updateError } = await supabase
+          .from("turning_schedules")
+          .update({
+            scheduled_at: scheduledFor(dayNumber),
+            reminder_sent: false,
+          })
+          .eq("id", row.id)
+          .neq("status", "completed");
+
+        if (updateError) {
+          throw new Error(
+            `Could not update Day ${dayNumber}: ${updateError.message}`
+          );
+        }
+      }
+    }
+
+    // Remove pending schedules beyond the selected variety duration.
+    const extraPendingIds = (existing ?? [])
+      .filter(
+        (row) =>
+          Number(row.turning_number) > totalDays &&
+          row.status !== "completed"
+      )
+      .map((row) => row.id);
+
+    if (extraPendingIds.length > 0) {
+      const { error: deleteError } = await supabase
+        .from("turning_schedules")
+        .delete()
+        .in("id", extraPendingIds)
+        .neq("status", "completed");
+
+      if (deleteError) {
+        throw new Error(
+          `Could not remove extra pending schedules: ${deleteError.message}`
+        );
+      }
+    }
+
+    // Insert missing schedules from Day 1 up to the variety duration.
+    const missing = Array.from(
+      { length: totalDays },
+      (_, index) => index + 1
+    )
+      .filter((dayNumber) => !existingByNumber.has(dayNumber))
+      .map((dayNumber) => ({
+        batch_id: batchId,
+        turning_number: dayNumber,
+        scheduled_at: scheduledFor(dayNumber),
+        status: "pending",
+        reminder_sent: false,
+      }));
+
+    if (missing.length > 0) {
+      const { error: insertError } = await supabase
+        .from("turning_schedules")
+        .insert(missing);
+
+      if (insertError) {
+        throw new Error(
+          `Could not generate turning schedules: ${insertError.message}`
+        );
+      }
+    }
+  }
+
+  /* ---------- Create Modal ---------- */
+
+  function openCreateModal() {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setForm(createEmptyForm());
     setModalOpen(true);
   }
 
@@ -193,41 +384,48 @@ export default function Page() {
     if (saving) return;
 
     setModalOpen(false);
-    setForm(emptyFormState);
+    setForm(createEmptyForm());
   }
 
   function handleFarmerChange(farmerId: string) {
     const assignedFarm = getFarmForFarmer(farmerId);
 
-    setForm({
-      ...form,
+    setForm((prev) => ({
+      ...prev,
       farmer_id: farmerId,
       farm_id: assignedFarm?.id ?? "",
-    });
+    }));
   }
 
-  /* ---------- Generate batch code ---------- */
+  /* ---------- Generate Batch Code ---------- */
 
   async function generateBatchCode() {
-    const { count, error } = await supabase
+    const { data, error } = await supabase
       .from("fermentation_batches")
-      .select("*", {
-        count: "exact",
-        head: true,
-      });
+      .select("batch_code");
 
     if (error) {
-      throw new Error(error.message);
+      throw new Error(`Unable to generate batch code: ${error.message}`);
     }
 
-    const next = (count ?? 0) + 1;
+    const existingNumbers = (data ?? [])
+      .map((batch) => {
+        const match = batch.batch_code?.match(/^BATCH-(\d+)$/i);
+        return match ? Number(match[1]) : 0;
+      })
+      .filter((number) => Number.isSafeInteger(number) && number >= 0);
 
-    return `BATCH-${String(next).padStart(4, "0")}`;
+    const existingSet = new Set(existingNumbers);
+    let nextNumber = Math.max(0, ...existingNumbers) + 1;
+
+    while (existingSet.has(nextNumber)) nextNumber++;
+
+    return `BATCH-${String(nextNumber).padStart(4, "0")}`;
   }
 
-  /* ---------- Create batch ---------- */
+  /* ---------- Create Batch ---------- */
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
     if (!form.farmer_id) {
@@ -242,65 +440,114 @@ export default function Page() {
       return;
     }
 
-    if (!form.start_date) {
-      setErrorMsg("Please select a start date.");
+    if (!form.start_date || !form.start_time) {
+      setErrorMsg("Please select the start date and start time.");
       return;
     }
 
     setSaving(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
 
     try {
-      const batch_code = await generateBatchCode();
+      const startedAt = toManilaISOString(
+        form.start_date,
+        form.start_time
+      );
+
+      const totalDays = getDurationDays(form.variety);
 
       const payload = {
-        batch_code,
         farmer_id: form.farmer_id,
         farm_id: form.farm_id,
         size_kg: Number(form.size_kg),
         variety: form.variety,
         method: form.method,
         start_date: form.start_date,
+        started_at: startedAt,
         status: "ongoing",
         notes: form.notes.trim() || null,
       };
 
-      const { error } = await supabase
-        .from("fermentation_batches")
-        .insert(payload);
+      let newBatch: { id: string } | null = null;
+      let batchCode = "";
 
-      if (error) {
-        setErrorMsg(error.message);
-        return;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        batchCode = await generateBatchCode();
+
+        const { data, error } = await supabase
+          .from("fermentation_batches")
+          .insert({
+            ...payload,
+            batch_code: batchCode,
+          })
+          .select("id")
+          .single();
+
+        if (!error && data) {
+          newBatch = data;
+          break;
+        }
+
+        if (
+          error?.code === "23505" &&
+          (error.message.includes("fermentation_batches_batch_code_key") ||
+            error.details?.includes("batch_code"))
+        ) {
+          continue;
+        }
+
+        throw new Error(error?.message ?? "Failed to create batch.");
       }
 
-      closeModal();
+      if (!newBatch) {
+        throw new Error(
+          "Unable to generate a unique batch code after 5 attempts."
+        );
+      }
+
+      await syncTurningSchedules(
+        newBatch.id,
+        startedAt,
+        form.variety
+      );
+
+      setModalOpen(false);
+      setForm(createEmptyForm());
+
+      setSuccessMsg(
+        `${batchCode} created successfully. ${totalDays} turning schedules were generated for ${form.variety}.`
+      );
+
       await loadData();
     } catch (error) {
       setErrorMsg(
-        error instanceof Error
-          ? error.message
-          : "Something went wrong."
+        error instanceof Error ? error.message : "Something went wrong."
       );
     } finally {
       setSaving(false);
     }
   }
 
-  /* =========================================================
-     EDIT BATCH
-  ========================================================= */
+  /* ---------- Edit Batch ---------- */
 
   function openEditModal(batch: Batch) {
+    const dateTime = getManilaInputs(
+      batch.started_at,
+      batch.start_date
+    );
+
+    setErrorMsg(null);
+    setSuccessMsg(null);
+
     setEditForm({
       farmer_id: batch.farmer_id,
       farm_id: batch.farm_id,
       size_kg: String(batch.size_kg),
       variety: batch.variety,
       method: batch.method,
-      start_date:
-        batch.start_date?.slice(0, 10) ??
-        new Date().toISOString().slice(0, 10),
+      start_date: dateTime.date,
+      start_time: dateTime.time,
       notes: batch.notes ?? "",
     });
 
@@ -311,22 +558,20 @@ export default function Page() {
     if (saving) return;
 
     setEditTarget(null);
-    setEditForm(emptyFormState);
+    setEditForm(createEmptyForm());
   }
 
   function handleEditFarmerChange(farmerId: string) {
     const assignedFarm = getFarmForFarmer(farmerId);
 
-    setEditForm({
-      ...editForm,
+    setEditForm((prev) => ({
+      ...prev,
       farmer_id: farmerId,
       farm_id: assignedFarm?.id ?? "",
-    });
+    }));
   }
 
-  /* ---------- Edit batch ---------- */
-
-  async function handleEditSubmit(e: React.FormEvent) {
+  async function handleEditSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
     if (!editTarget) return;
@@ -337,56 +582,74 @@ export default function Page() {
     }
 
     if (!editForm.farm_id) {
-      setErrorMsg(
-        "This farmer does not have an assigned farm yet."
-      );
+      setErrorMsg("This farmer does not have an assigned farm yet.");
       return;
     }
 
-    if (!editForm.start_date) {
-      setErrorMsg("Please select a start date.");
+    if (!editForm.start_date || !editForm.start_time) {
+      setErrorMsg("Please select the start date and start time.");
       return;
     }
 
     setSaving(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
 
-    const payload = {
-      farmer_id: editForm.farmer_id,
-      farm_id: editForm.farm_id,
-      size_kg: Number(editForm.size_kg),
-      variety: editForm.variety,
-      method: editForm.method,
-      start_date: editForm.start_date,
-      notes: editForm.notes.trim() || null,
-    };
+    try {
+      const startedAt = toManilaISOString(
+        editForm.start_date,
+        editForm.start_time
+      );
 
-    const { error } = await supabase
-      .from("fermentation_batches")
-      .update(payload)
-      .eq("id", editTarget.id);
+      const payload = {
+        farmer_id: editForm.farmer_id,
+        farm_id: editForm.farm_id,
+        size_kg: Number(editForm.size_kg),
+        variety: editForm.variety,
+        method: editForm.method,
+        start_date: editForm.start_date,
+        started_at: startedAt,
+        notes: editForm.notes.trim() || null,
+      };
 
-    if (error) {
-      setErrorMsg(error.message);
+      const { error } = await supabase
+        .from("fermentation_batches")
+        .update(payload)
+        .eq("id", editTarget.id);
+
+      if (error) throw new Error(error.message);
+
+      await syncTurningSchedules(
+        editTarget.id,
+        startedAt,
+        editForm.variety
+      );
+
+      setEditTarget(null);
+      setEditForm(createEmptyForm());
+
+      setSuccessMsg(
+        `${editTarget.batch_code} updated. ${getDurationDays(editForm.variety)} schedules apply to ${editForm.variety}. Completed schedules were preserved.`
+      );
+
+      await loadData();
+    } catch (error) {
+      setErrorMsg(
+        error instanceof Error ? error.message : "Something went wrong."
+      );
+    } finally {
       setSaving(false);
-      return;
     }
-
-    setSaving(false);
-
-    closeEditModal();
-    await loadData();
   }
 
-  /* =========================================================
-     MARK COMPLETE
-  ========================================================= */
+  /* ---------- Mark Complete ---------- */
 
   async function confirmComplete() {
     if (!completeTarget) return;
 
     setSaving(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
 
     const { error } = await supabase
       .from("fermentation_batches")
@@ -402,21 +665,24 @@ export default function Page() {
       return;
     }
 
+    setSuccessMsg(
+      `${completeTarget.batch_code} was marked as completed.`
+    );
+
     setSaving(false);
     setCompleteTarget(null);
 
     await loadData();
   }
 
-  /* =========================================================
-     DELETE
-  ========================================================= */
+  /* ---------- Delete Batch ---------- */
 
   async function confirmDelete() {
     if (!deleteTarget) return;
 
     setSaving(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
 
     const { error } = await supabase
       .from("fermentation_batches")
@@ -424,79 +690,54 @@ export default function Page() {
       .eq("id", deleteTarget.id);
 
     if (error) {
-      setErrorMsg(error.message);
+      console.error("DELETE BATCH ERROR:", error);
+      setErrorMsg(`Failed to delete batch: ${error.message}`);
       setSaving(false);
       return;
     }
 
+    setSuccessMsg(`${deleteTarget.batch_code} was deleted.`);
     setSaving(false);
     setDeleteTarget(null);
 
     await loadData();
   }
 
-  /* =========================================================
-     RENDER
-  ========================================================= */
+  /* ---------- Render ---------- */
 
   return (
     <div>
-      {/* ---------- Header ---------- */}
-
       <div className="page-header">
         <div>
           <h1>Fermentation batches</h1>
-
           <div className="page-subtitle">
-            Create batches, track day-by-day progress, mark as complete.
+            Create batches, track day-by-day progress, and manage fermentation.
           </div>
         </div>
 
-        <button
-          className="fb-btn-primary"
-          onClick={openCreateModal}
-        >
+        <button className="fb-btn-primary" onClick={openCreateModal}>
           + Create new batch
         </button>
       </div>
 
-      {/* ---------- Main Card ---------- */}
-
       <div className="card">
         <div className="fb-toolbar">
           <div className="fb-tabs">
-            <button
-              className={`fb-tab ${
-                statusTab === "all"
-                  ? "fb-tab-active"
-                  : ""
-              }`}
-              onClick={() => setStatusTab("all")}
-            >
-              All
-            </button>
-
-            <button
-              className={`fb-tab ${
-                statusTab === "ongoing"
-                  ? "fb-tab-active"
-                  : ""
-              }`}
-              onClick={() => setStatusTab("ongoing")}
-            >
-              Ongoing
-            </button>
-
-            <button
-              className={`fb-tab ${
-                statusTab === "completed"
-                  ? "fb-tab-active"
-                  : ""
-              }`}
-              onClick={() => setStatusTab("completed")}
-            >
-              Completed
-            </button>
+            {(["all", "ongoing", "completed"] as const).map((tab) => (
+              <button
+                key={tab}
+                className={`fb-tab ${
+                  statusTab === tab ? "fb-tab-active" : ""
+                }`}
+                onClick={() => setStatusTab(tab)}
+              >
+                {tab === "all"
+                  ? "All"
+                  : tab === "ongoing"
+                    ? "Ongoing"
+                    : "Completed"}
+              </button>
+            ))}
           </div>
 
           <input
@@ -507,16 +748,11 @@ export default function Page() {
           />
         </div>
 
-        {errorMsg && (
-          <div className="fb-error">
-            {errorMsg}
-          </div>
-        )}
+        {errorMsg && <div className="fb-error">{errorMsg}</div>}
+        {successMsg && <div className="fb-success">{successMsg}</div>}
 
         {loading ? (
-          <div className="fb-empty">
-            Loading batches...
-          </div>
+          <div className="fb-empty">Loading batches...</div>
         ) : filteredBatches.length === 0 ? (
           <div className="fb-empty">
             {batches.length === 0
@@ -534,21 +770,17 @@ export default function Page() {
                   <th>Variety</th>
                   <th>Method</th>
                   <th>Size (kg)</th>
+                  <th>Start date & time</th>
                   <th>Progress</th>
                   <th>Status</th>
-                  <th className="fb-actions-col">
-                    Actions
-                  </th>
+                  <th className="fb-actions-col">Actions</th>
                 </tr>
               </thead>
 
               <tbody>
                 {filteredBatches.map((batch) => (
                   <tr key={batch.id}>
-                    <td
-                      data-label="Batch code"
-                      className="fb-batch-code"
-                    >
+                    <td data-label="Batch code" className="fb-batch-code">
                       {batch.batch_code}
                     </td>
 
@@ -560,16 +792,12 @@ export default function Page() {
                       {batch.farms?.name ?? "—"}
                     </td>
 
-                    <td data-label="Variety">
-                      {batch.variety}
-                    </td>
+                    <td data-label="Variety">{batch.variety}</td>
+                    <td data-label="Method">{batch.method}</td>
+                    <td data-label="Size (kg)">{batch.size_kg}</td>
 
-                    <td data-label="Method">
-                      {batch.method}
-                    </td>
-
-                    <td data-label="Size (kg)">
-                      {batch.size_kg}
+                    <td data-label="Start date & time">
+                      {formatManilaDateTime(batch.started_at)}
                     </td>
 
                     <td data-label="Progress">
@@ -594,9 +822,7 @@ export default function Page() {
                       <div className="fb-row-actions">
                         <button
                           className="fb-btn-ghost"
-                          onClick={() =>
-                            openEditModal(batch)
-                          }
+                          onClick={() => openEditModal(batch)}
                         >
                           Edit
                         </button>
@@ -604,9 +830,7 @@ export default function Page() {
                         {batch.status !== "completed" && (
                           <button
                             className="fb-btn-ghost"
-                            onClick={() =>
-                              setCompleteTarget(batch)
-                            }
+                            onClick={() => setCompleteTarget(batch)}
                           >
                             Mark complete
                           </button>
@@ -614,9 +838,7 @@ export default function Page() {
 
                         <button
                           className="fb-btn-ghost fb-btn-danger"
-                          onClick={() =>
-                            setDeleteTarget(batch)
-                          }
+                          onClick={() => setDeleteTarget(batch)}
                         >
                           Delete
                         </button>
@@ -630,69 +852,40 @@ export default function Page() {
         )}
       </div>
 
-      {/* =====================================================
-          CREATE BATCH MODAL
-      ===================================================== */}
+      {/* CREATE BATCH MODAL */}
 
       {modalOpen && (
-        <div
-          className="fb-modal-overlay"
-          onClick={closeModal}
-        >
-          <div
-            className="fb-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <div className="fb-modal-overlay" onClick={closeModal}>
+          <div className="fb-modal" onClick={(e) => e.stopPropagation()}>
             <h2>Create new batch</h2>
 
             <form onSubmit={handleSubmit}>
-              {/* Farmer */}
-
               <label className="fb-field">
                 <span>Select farmer</span>
-
                 <select
                   value={form.farmer_id}
-                  onChange={(e) =>
-                    handleFarmerChange(
-                      e.target.value
-                    )
-                  }
+                  onChange={(e) => handleFarmerChange(e.target.value)}
                   required
                 >
-                  <option
-                    value=""
-                    disabled
-                  >
+                  <option value="" disabled>
                     Choose a farmer
                   </option>
 
                   {farmers.map((farmer) => (
-                    <option
-                      key={farmer.id}
-                      value={farmer.id}
-                    >
+                    <option key={farmer.id} value={farmer.id}>
                       {farmer.full_name}
                     </option>
                   ))}
                 </select>
               </label>
 
-              {/* Assigned Farm */}
-
               {form.farmer_id && (
                 <div className="assigned-farm-box">
-                  <div className="assigned-farm-label">
-                    Assigned farm
-                  </div>
+                  <div className="assigned-farm-label">Assigned farm</div>
 
                   {form.farm_id ? (
                     <div className="assigned-farm-name">
-                      {
-                        getFarmForFarmer(
-                          form.farmer_id
-                        )?.name
-                      }
+                      {getFarmForFarmer(form.farmer_id)?.name}
                     </div>
                   ) : (
                     <div className="assigned-farm-warning">
@@ -702,26 +895,17 @@ export default function Page() {
                 </div>
               )}
 
-              {/* Batch Size + Start Date */}
-
               <div className="fb-field-row">
                 <label className="fb-field">
                   <span>Batch size (kg)</span>
-
                   <select
                     value={form.size_kg}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        size_kg: e.target.value,
-                      })
+                      setForm({ ...form, size_kg: e.target.value })
                     }
                   >
                     {SIZE_OPTIONS.map((size) => (
-                      <option
-                        key={size}
-                        value={size}
-                      >
+                      <option key={size} value={size}>
                         {size} kg
                       </option>
                     ))}
@@ -730,97 +914,93 @@ export default function Page() {
 
                 <label className="fb-field">
                   <span>Start date</span>
-
                   <input
                     type="date"
                     value={form.start_date}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        start_date:
-                          e.target.value,
-                      })
+                      setForm({ ...form, start_date: e.target.value })
                     }
                     required
                   />
                 </label>
               </div>
 
-              {/* Variety + Method */}
+              <label className="fb-field">
+                <span>Start time</span>
+                <input
+                  type="time"
+                  value={form.start_time}
+                  onChange={(e) =>
+                    setForm({ ...form, start_time: e.target.value })
+                  }
+                  required
+                />
+                <small className="fb-hint">
+                  Set the actual time when cacao fermentation starts.
+                  Schedules will follow this time.
+                </small>
+              </label>
 
               <div className="fb-field-row">
                 <label className="fb-field">
                   <span>Variety</span>
-
                   <select
                     value={form.variety}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        variety:
-                          e.target.value,
-                      })
+                      setForm({ ...form, variety: e.target.value })
                     }
                   >
-                    {VARIETY_OPTIONS.map(
-                      (variety) => (
-                        <option
-                          key={variety}
-                          value={variety}
-                        >
-                          {variety}
-                        </option>
-                      )
-                    )}
+                    {VARIETY_OPTIONS.map((variety) => (
+                      <option key={variety} value={variety}>
+                        {variety}
+                      </option>
+                    ))}
                   </select>
                 </label>
 
                 <label className="fb-field">
                   <span>Method</span>
-
                   <select
                     value={form.method}
                     onChange={(e) =>
-                      setForm({
-                        ...form,
-                        method:
-                          e.target.value,
-                      })
+                      setForm({ ...form, method: e.target.value })
                     }
                   >
-                    {METHOD_OPTIONS.map(
-                      (method) => (
-                        <option
-                          key={method}
-                          value={method}
-                        >
-                          {method}
-                        </option>
-                      )
-                    )}
+                    {METHOD_OPTIONS.map((method) => (
+                      <option key={method} value={method}>
+                        {method}
+                      </option>
+                    ))}
                   </select>
                 </label>
               </div>
 
-              {/* Notes */}
+              <div className="fb-schedule-info">
+                <strong>Automatic fermentation schedule</strong>
+                <span>
+                  {form.variety}: {getDurationDays(form.variety)} days
+                </span>
+                <span>
+                  {getDurationDays(form.variety)} turning schedules will be
+                  generated.
+                </span>
+                <span>
+                  Each schedule is set 24 hours after the previous day,
+                  following the selected start time.
+                </span>
+              </div>
 
               <label className="fb-field">
                 <span>Notes (optional)</span>
-
                 <textarea
                   value={form.notes}
                   onChange={(e) =>
-                    setForm({
-                      ...form,
-                      notes: e.target.value,
-                    })
+                    setForm({ ...form, notes: e.target.value })
                   }
                   placeholder="Any additional notes about this batch..."
                   rows={3}
                 />
               </label>
-
-              {/* Buttons */}
 
               <div className="fb-modal-actions">
                 <button
@@ -835,15 +1015,9 @@ export default function Page() {
                 <button
                   type="submit"
                   className="fb-btn-primary"
-                  disabled={
-                    saving ||
-                    !form.farmer_id ||
-                    !form.farm_id
-                  }
+                  disabled={saving || !form.farmer_id || !form.farm_id}
                 >
-                  {saving
-                    ? "Creating..."
-                    : "Create batch"}
+                  {saving ? "Creating..." : "Create batch"}
                 </button>
               </div>
             </form>
@@ -851,71 +1025,42 @@ export default function Page() {
         </div>
       )}
 
-      {/* =====================================================
-          EDIT BATCH MODAL
-      ===================================================== */}
+      {/* EDIT BATCH MODAL */}
 
       {editTarget && (
-        <div
-          className="fb-modal-overlay"
-          onClick={closeEditModal}
-        >
-          <div
-            className="fb-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2>
-              Edit batch — {editTarget.batch_code}
-            </h2>
+        <div className="fb-modal-overlay" onClick={closeEditModal}>
+          <div className="fb-modal" onClick={(e) => e.stopPropagation()}>
+            <h2>Edit batch — {editTarget.batch_code}</h2>
 
             <form onSubmit={handleEditSubmit}>
-              {/* Farmer */}
-
               <label className="fb-field">
                 <span>Select farmer</span>
-
                 <select
                   value={editForm.farmer_id}
                   onChange={(e) =>
-                    handleEditFarmerChange(
-                      e.target.value
-                    )
+                    handleEditFarmerChange(e.target.value)
                   }
                   required
                 >
-                  <option
-                    value=""
-                    disabled
-                  >
+                  <option value="" disabled>
                     Choose a farmer
                   </option>
 
                   {farmers.map((farmer) => (
-                    <option
-                      key={farmer.id}
-                      value={farmer.id}
-                    >
+                    <option key={farmer.id} value={farmer.id}>
                       {farmer.full_name}
                     </option>
                   ))}
                 </select>
               </label>
 
-              {/* Assigned Farm */}
-
               {editForm.farmer_id && (
                 <div className="assigned-farm-box">
-                  <div className="assigned-farm-label">
-                    Assigned farm
-                  </div>
+                  <div className="assigned-farm-label">Assigned farm</div>
 
                   {editForm.farm_id ? (
                     <div className="assigned-farm-name">
-                      {
-                        getFarmForFarmer(
-                          editForm.farmer_id
-                        )?.name
-                      }
+                      {getFarmForFarmer(editForm.farmer_id)?.name}
                     </div>
                   ) : (
                     <div className="assigned-farm-warning">
@@ -925,27 +1070,20 @@ export default function Page() {
                 </div>
               )}
 
-              {/* Batch Size + Start Date */}
-
               <div className="fb-field-row">
                 <label className="fb-field">
                   <span>Batch size (kg)</span>
-
                   <select
                     value={editForm.size_kg}
                     onChange={(e) =>
                       setEditForm({
                         ...editForm,
-                        size_kg:
-                          e.target.value,
+                        size_kg: e.target.value,
                       })
                     }
                   >
                     {SIZE_OPTIONS.map((size) => (
-                      <option
-                        key={size}
-                        value={size}
-                      >
+                      <option key={size} value={size}>
                         {size} kg
                       </option>
                     ))}
@@ -954,15 +1092,13 @@ export default function Page() {
 
                 <label className="fb-field">
                   <span>Start date</span>
-
                   <input
                     type="date"
                     value={editForm.start_date}
                     onChange={(e) =>
                       setEditForm({
                         ...editForm,
-                        start_date:
-                          e.target.value,
+                        start_date: e.target.value,
                       })
                     }
                     required
@@ -970,67 +1106,78 @@ export default function Page() {
                 </label>
               </div>
 
-              {/* Variety + Method */}
+              <label className="fb-field">
+                <span>Start time</span>
+                <input
+                  type="time"
+                  value={editForm.start_time}
+                  onChange={(e) =>
+                    setEditForm({
+                      ...editForm,
+                      start_time: e.target.value,
+                    })
+                  }
+                  required
+                />
+                <small className="fb-hint">
+                  Changing the start time updates pending schedules only.
+                  Completed schedules remain unchanged.
+                </small>
+              </label>
 
               <div className="fb-field-row">
                 <label className="fb-field">
                   <span>Variety</span>
-
                   <select
                     value={editForm.variety}
                     onChange={(e) =>
                       setEditForm({
                         ...editForm,
-                        variety:
-                          e.target.value,
+                        variety: e.target.value,
                       })
                     }
                   >
-                    {VARIETY_OPTIONS.map(
-                      (variety) => (
-                        <option
-                          key={variety}
-                          value={variety}
-                        >
-                          {variety}
-                        </option>
-                      )
-                    )}
+                    {VARIETY_OPTIONS.map((variety) => (
+                      <option key={variety} value={variety}>
+                        {variety}
+                      </option>
+                    ))}
                   </select>
                 </label>
 
                 <label className="fb-field">
                   <span>Method</span>
-
                   <select
                     value={editForm.method}
                     onChange={(e) =>
                       setEditForm({
                         ...editForm,
-                        method:
-                          e.target.value,
+                        method: e.target.value,
                       })
                     }
                   >
-                    {METHOD_OPTIONS.map(
-                      (method) => (
-                        <option
-                          key={method}
-                          value={method}
-                        >
-                          {method}
-                        </option>
-                      )
-                    )}
+                    {METHOD_OPTIONS.map((method) => (
+                      <option key={method} value={method}>
+                        {method}
+                      </option>
+                    ))}
                   </select>
                 </label>
               </div>
 
-              {/* Notes */}
+              <div className="fb-schedule-info">
+                <strong>Updated fermentation schedule</strong>
+                <span>
+                  {editForm.variety}: {getDurationDays(editForm.variety)} days
+                </span>
+                <span>
+                  {getDurationDays(editForm.variety)} schedules will apply
+                  after saving.
+                </span>
+              </div>
 
               <label className="fb-field">
                 <span>Notes (optional)</span>
-
                 <textarea
                   value={editForm.notes}
                   onChange={(e) =>
@@ -1043,8 +1190,6 @@ export default function Page() {
                   rows={3}
                 />
               </label>
-
-              {/* Buttons */}
 
               <div className="fb-modal-actions">
                 <button
@@ -1065,9 +1210,7 @@ export default function Page() {
                     !editForm.farm_id
                   }
                 >
-                  {saving
-                    ? "Saving..."
-                    : "Save changes"}
+                  {saving ? "Saving..." : "Save changes"}
                 </button>
               </div>
             </form>
@@ -1075,43 +1218,28 @@ export default function Page() {
         </div>
       )}
 
-      {/* =====================================================
-          COMPLETE MODAL
-      ===================================================== */}
+      {/* COMPLETE MODAL */}
 
       {completeTarget && (
         <div
           className="fb-modal-overlay"
-          onClick={() =>
-            !saving &&
-            setCompleteTarget(null)
-          }
+          onClick={() => !saving && setCompleteTarget(null)}
         >
           <div
             className="fb-modal fb-modal-sm"
-            onClick={(e) =>
-              e.stopPropagation()
-            }
+            onClick={(e) => e.stopPropagation()}
           >
-            <h2>
-              Mark batch as complete?
-            </h2>
+            <h2>Mark batch as complete?</h2>
 
             <p className="fb-modal-text">
-              <strong>
-                {completeTarget.batch_code}
-              </strong>{" "}
-              will be marked complete and its data
-              locked. This moves it to the
-              Completed tab.
+              <strong>{completeTarget.batch_code}</strong> will be marked
+              complete and moved to the Completed tab.
             </p>
 
             <div className="fb-modal-actions">
               <button
                 className="fb-btn-ghost"
-                onClick={() =>
-                  setCompleteTarget(null)
-                }
+                onClick={() => setCompleteTarget(null)}
                 disabled={saving}
               >
                 Cancel
@@ -1122,49 +1250,36 @@ export default function Page() {
                 onClick={confirmComplete}
                 disabled={saving}
               >
-                {saving
-                  ? "Saving..."
-                  : "Mark as complete"}
+                {saving ? "Saving..." : "Mark as complete"}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* =====================================================
-          DELETE MODAL
-      ===================================================== */}
+      {/* DELETE MODAL */}
 
       {deleteTarget && (
         <div
           className="fb-modal-overlay"
-          onClick={() =>
-            !saving &&
-            setDeleteTarget(null)
-          }
+          onClick={() => !saving && setDeleteTarget(null)}
         >
           <div
             className="fb-modal fb-modal-sm"
-            onClick={(e) =>
-              e.stopPropagation()
-            }
+            onClick={(e) => e.stopPropagation()}
           >
             <h2>Delete batch?</h2>
 
             <p className="fb-modal-text">
               This will permanently remove{" "}
-              <strong>
-                {deleteTarget.batch_code}
-              </strong>
-              . This action cannot be undone.
+              <strong>{deleteTarget.batch_code}</strong>. This action cannot
+              be undone.
             </p>
 
             <div className="fb-modal-actions">
               <button
                 className="fb-btn-ghost"
-                onClick={() =>
-                  setDeleteTarget(null)
-                }
+                onClick={() => setDeleteTarget(null)}
                 disabled={saving}
               >
                 Cancel
@@ -1175,18 +1290,14 @@ export default function Page() {
                 onClick={confirmDelete}
                 disabled={saving}
               >
-                {saving
-                  ? "Deleting..."
-                  : "Delete batch"}
+                {saving ? "Deleting..." : "Delete batch"}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* =====================================================
-          STYLES
-      ===================================================== */}
+      {/* STYLES */}
 
       <style jsx>{`
         .page-header {
@@ -1241,7 +1352,10 @@ export default function Page() {
           outline: none;
         }
 
-        .fb-search:focus {
+        .fb-search:focus,
+        .fb-field input:focus,
+        .fb-field select:focus,
+        .fb-field textarea:focus {
           border-color: #6c4ff6;
           box-shadow: 0 0 0 3px rgba(108, 79, 246, 0.15);
         }
@@ -1250,6 +1364,16 @@ export default function Page() {
           background: #fef2f2;
           color: #b91c1c;
           border: 1px solid #fbd5d5;
+          padding: 10px 14px;
+          border-radius: 10px;
+          font-size: 13px;
+          margin-bottom: 16px;
+        }
+
+        .fb-success {
+          background: #ecfdf3;
+          color: #15803d;
+          border: 1px solid #bbf7d0;
           padding: 10px 14px;
           border-radius: 10px;
           font-size: 13px;
@@ -1380,8 +1504,6 @@ export default function Page() {
           background: #b91c1c;
         }
 
-        /* ---------- Assigned Farm ---------- */
-
         .assigned-farm-box {
           margin-bottom: 16px;
           padding: 12px 14px;
@@ -1410,7 +1532,31 @@ export default function Page() {
           color: #b45309;
         }
 
-        /* ---------- Modal ---------- */
+        .fb-schedule-info {
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+          padding: 12px 14px;
+          margin-bottom: 16px;
+          background: #f8f9fc;
+          border: 1px solid #e5e7eb;
+          border-radius: 10px;
+          color: #4b5563;
+          font-size: 12px;
+        }
+
+        .fb-schedule-info strong {
+          color: #111827;
+          font-size: 13px;
+          margin-bottom: 2px;
+        }
+
+        .fb-hint {
+          font-size: 11px;
+          line-height: 1.5;
+          color: #6b7280;
+          font-weight: 400;
+        }
 
         .fb-modal-overlay {
           position: fixed;
@@ -1465,11 +1611,14 @@ export default function Page() {
 
         .fb-field-row .fb-field {
           flex: 1;
+          min-width: 0;
         }
 
         .fb-field input,
         .fb-field select,
         .fb-field textarea {
+          width: 100%;
+          box-sizing: border-box;
           font-weight: 400;
           padding: 10px 14px;
           border-radius: 10px;
@@ -1478,13 +1627,6 @@ export default function Page() {
           outline: none;
           font-family: inherit;
           resize: vertical;
-        }
-
-        .fb-field input:focus,
-        .fb-field select:focus,
-        .fb-field textarea:focus {
-          border-color: #6c4ff6;
-          box-shadow: 0 0 0 3px rgba(108, 79, 246, 0.15);
         }
 
         .fb-modal-actions {
@@ -1514,6 +1656,7 @@ export default function Page() {
           .fb-table td {
             display: block;
             width: 100%;
+            box-sizing: border-box;
           }
 
           .fb-table tr {
@@ -1527,6 +1670,7 @@ export default function Page() {
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 12px;
             padding: 10px 16px;
             border-bottom: 1px solid var(--color-border, #f0f1f5);
             white-space: normal;
@@ -1566,26 +1710,22 @@ export default function Page() {
   );
 }
 
-/* ---------- Helpers ---------- */
+/* ---------- Progress Helper ---------- */
 
 function formatProgress(batch: Batch) {
   if (batch.status === "completed") {
     return "Complete";
   }
 
-  const start = new Date(batch.start_date);
-  const today = new Date();
+  const startTimestamp = batch.started_at
+    ? new Date(batch.started_at).getTime()
+    : new Date(`${batch.start_date}T00:00:00+08:00`).getTime();
 
-  const dayNumber =
-    Math.floor(
-      (today.getTime() - start.getTime()) /
-        (1000 * 60 * 60 * 24)
-    ) + 1;
+  const elapsed = Date.now() - startTimestamp;
+  const dayNumber = Math.floor(elapsed / HOURS_24) + 1;
 
-  const clampedDay = Math.max(
-    1,
-    Math.min(dayNumber, DEFAULT_TOTAL_DAYS)
-  );
+  const totalDays = getDurationDays(batch.variety);
+  const clampedDay = Math.max(1, Math.min(dayNumber, totalDays));
 
-  return `Day ${clampedDay} of ${DEFAULT_TOTAL_DAYS}`;
+  return `Day ${clampedDay} of ${totalDays}`;
 }

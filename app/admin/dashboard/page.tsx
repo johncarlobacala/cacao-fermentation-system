@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { StatCard } from "@/components/ui/StatCard";
-import { SimpleLineChart } from "@/components/ui/SimpleLineChart";
+import { SimpleLineChart, type ChartPoint } from "@/components/ui/SimpleLineChart";
 
 /* ============================================================
    TYPES
@@ -12,7 +12,7 @@ import { SimpleLineChart } from "@/components/ui/SimpleLineChart";
 type Alert = {
   id: string;
   alert_type: string;
-  temperature_value: number;
+  temperature_value: number | null;
   created_at: string;
   fermentation_batches?: { batch_code: string } | null;
 };
@@ -32,10 +32,11 @@ type Turning = {
 type CompletedBatch = {
   id: string;
   batch_code: string;
-  completed_at: string;
+  completed_at: string | null;
 };
 
 type Reading = {
+  sensor_id?: string | null;
   temperature: number | null;
   ph: number | null;
   humidity: number | null;
@@ -52,14 +53,38 @@ type ActiveBatch = {
   farmer_name: string;
 };
 
+type RangeOption = "6h" | "12h" | "24h" | "3d" | "7d";
+
+type SensorStatus = "low" | "normal" | "high" | "unavailable" | "calibration";
+
 /* ============================================================
    SETTINGS
 ============================================================ */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const READINGS_LIMIT = 200; // max points kept for the charts
-const POLL_MS = 10_000; // backup refresh every 10 seconds
-const SENSOR_ONLINE_WINDOW_MS = 5 * 60 * 1000; // online = reading within 5 min
+const READINGS_HISTORY_DAYS = 7;
+const READINGS_LIMIT = 1000;
+const POLL_MS = 10_000;
+const SENSOR_ONLINE_WINDOW_MS = 5 * 60 * 1000;
+
+// Initial target ranges. Update these when your final validated
+// project thresholds are approved.
+const TEMPERATURE_MIN = 40;
+const TEMPERATURE_MAX = 45;
+
+const HUMIDITY_MIN = 70;
+const HUMIDITY_MAX = 90;
+
+// pH is intentionally not classified until the sensor is calibrated.
+const PH_CALIBRATED = false;
+
+const RANGE_MS: Record<RangeOption, number> = {
+  "6h": 6 * 60 * 60 * 1000,
+  "12h": 12 * 60 * 60 * 1000,
+  "24h": DAY_MS,
+  "3d": 3 * DAY_MS,
+  "7d": 7 * DAY_MS,
+};
 
 /* ============================================================
    NOTIFICATION BELL
@@ -119,16 +144,23 @@ export default function AdminDashboardPage() {
 
   const [loading, setLoading] = useState(true);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [chartRange, setChartRange] = useState<RangeOption>("24h");
 
   /* ----------------------------------------------------------
-     SENSOR READINGS (last 24h, newest 200, shown oldest -> newest)
+     SENSOR READINGS
+     Loads the latest readings within the previous 7 days.
   ---------------------------------------------------------- */
+
   async function fetchReadings(): Promise<Reading[]> {
+    const cutoff = new Date(
+      Date.now() - READINGS_HISTORY_DAYS * DAY_MS
+    ).toISOString();
+
     const { data, error } = await supabase
       .from("sensor_readings")
-      .select("temperature, ph, humidity, recorded_at")
-      .gte("recorded_at", new Date(Date.now() - DAY_MS).toISOString())
-      .order("recorded_at", { ascending: false }) // newest first
+      .select("sensor_id, temperature, ph, humidity, recorded_at")
+      .gte("recorded_at", cutoff)
+      .order("recorded_at", { ascending: false })
       .limit(READINGS_LIMIT);
 
     if (error) {
@@ -136,16 +168,19 @@ export default function AdminDashboardPage() {
       return [];
     }
 
-    return ((data as Reading[]) ?? []).reverse(); // oldest -> newest
+    return ((data as Reading[]) ?? []).reverse();
   }
 
   /* ----------------------------------------------------------
-     SENSOR ONLINE / OFFLINE (automatic)
-     A sensor is ONLINE if it sent a reading in the last 5 minutes.
+     SENSOR ONLINE / OFFLINE
   ---------------------------------------------------------- */
+
   async function fetchSensorStatus() {
     const [totalRes, recentRes] = await Promise.all([
-      supabase.from("sensors").select("*", { count: "exact", head: true }),
+      supabase.from("sensors").select("*", {
+        count: "exact",
+        head: true,
+      }),
       supabase
         .from("sensor_readings")
         .select("sensor_id")
@@ -166,8 +201,9 @@ export default function AdminDashboardPage() {
 
     const total = totalRes.count ?? 0;
     const onlineIds = new Set(
-      (recentRes.data ?? []).map((r: any) => r.sensor_id).filter(Boolean)
+      (recentRes.data ?? []).map((row: any) => row.sensor_id).filter(Boolean)
     );
+
     const online = Math.min(onlineIds.size, total);
 
     setSensorsOnline(online);
@@ -175,8 +211,9 @@ export default function AdminDashboardPage() {
   }
 
   /* ----------------------------------------------------------
-     ACTIVE FERMENTATION BATCHES
+     ACTIVE BATCHES
   ---------------------------------------------------------- */
+
   async function fetchActiveBatches(): Promise<ActiveBatch[]> {
     const { data: batches, error } = await supabase
       .from("fermentation_batches")
@@ -188,13 +225,15 @@ export default function AdminDashboardPage() {
       console.error("Active fermentation batches error:", error);
       return [];
     }
-    if (!batches || batches.length === 0) return [];
+
+    if (!batches?.length) return [];
 
     const farmerIds = Array.from(
-      new Set(batches.map((b: any) => b.farmer_id).filter(Boolean))
+      new Set(batches.map((batch: any) => batch.farmer_id).filter(Boolean))
     );
 
     let profiles: any[] = [];
+
     if (farmerIds.length > 0) {
       const { data, error: profilesError } = await supabase
         .from("profiles")
@@ -208,7 +247,7 @@ export default function AdminDashboardPage() {
       }
     }
 
-    const profileMap = new Map(profiles.map((p) => [p.id, p]));
+    const profileMap = new Map(profiles.map((profile) => [profile.id, profile]));
 
     return batches.map((batch: any) => ({
       id: batch.id,
@@ -218,7 +257,8 @@ export default function AdminDashboardPage() {
       status: batch.status,
       completed_at: batch.completed_at ?? null,
       farmer_name:
-        (batch.farmer_id && profileMap.get(batch.farmer_id)?.full_name) ||
+        (batch.farmer_id &&
+          profileMap.get(batch.farmer_id)?.full_name) ||
         "Unknown farmer",
     }));
   }
@@ -226,6 +266,7 @@ export default function AdminDashboardPage() {
   /* ----------------------------------------------------------
      UPCOMING TURNINGS
   ---------------------------------------------------------- */
+
   async function fetchUpcomingTurnings(): Promise<Turning[]> {
     const { data: schedules, error: schedulesError } = await supabase
       .from("turning_schedules")
@@ -239,13 +280,15 @@ export default function AdminDashboardPage() {
       console.error("Upcoming turnings error:", schedulesError);
       return [];
     }
-    if (!schedules || schedules.length === 0) return [];
+
+    if (!schedules?.length) return [];
 
     const batchIds = Array.from(
-      new Set(schedules.map((s: any) => s.batch_id).filter(Boolean))
+      new Set(schedules.map((schedule: any) => schedule.batch_id).filter(Boolean))
     );
 
     let batches: any[] = [];
+
     if (batchIds.length > 0) {
       const { data, error } = await supabase
         .from("fermentation_batches")
@@ -257,10 +300,11 @@ export default function AdminDashboardPage() {
     }
 
     const farmerIds = Array.from(
-      new Set(batches.map((b) => b.farmer_id).filter(Boolean))
+      new Set(batches.map((batch) => batch.farmer_id).filter(Boolean))
     );
 
     let farmerProfiles: any[] = [];
+
     if (farmerIds.length > 0) {
       const { data, error } = await supabase
         .from("profiles")
@@ -271,12 +315,16 @@ export default function AdminDashboardPage() {
       else farmerProfiles = data ?? [];
     }
 
-    const batchMap = new Map(batches.map((b) => [b.id, b]));
-    const profileMap = new Map(farmerProfiles.map((p) => [p.id, p]));
+    const batchMap = new Map(batches.map((batch) => [batch.id, batch]));
+    const profileMap = new Map(
+      farmerProfiles.map((profile) => [profile.id, profile])
+    );
 
     return schedules.map((schedule: any) => {
       const batch = batchMap.get(schedule.batch_id);
-      const profile = batch ? profileMap.get(batch.farmer_id) : undefined;
+      const profile = batch
+        ? profileMap.get(batch.farmer_id)
+        : undefined;
 
       return {
         id: schedule.id,
@@ -287,7 +335,9 @@ export default function AdminDashboardPage() {
           ? {
               batch_code: batch.batch_code,
               farmer_id: batch.farmer_id,
-              profiles: profile ? { full_name: profile.full_name } : null,
+              profiles: profile
+                ? { full_name: profile.full_name }
+                : null,
             }
           : null,
       };
@@ -295,8 +345,9 @@ export default function AdminDashboardPage() {
   }
 
   /* ----------------------------------------------------------
-     SMALL REFRESH HELPERS (used by load, realtime, and polling)
+     ALERTS
   ---------------------------------------------------------- */
+
   async function fetchRecentAlerts() {
     const { data, error } = await supabase
       .from("alerts")
@@ -310,8 +361,13 @@ export default function AdminDashboardPage() {
       console.error("Alerts error:", error);
       return;
     }
+
     setRecentAlerts((data as any) ?? []);
   }
+
+  /* ----------------------------------------------------------
+     COMPLETED BATCHES
+  ---------------------------------------------------------- */
 
   async function fetchCompleted() {
     const { data, error } = await supabase
@@ -325,8 +381,13 @@ export default function AdminDashboardPage() {
       console.error("Completed batches error:", error);
       return;
     }
+
     setRecentCompleted((data as any) ?? []);
   }
+
+  /* ----------------------------------------------------------
+     ACTIVE BATCH COUNT
+  ---------------------------------------------------------- */
 
   async function fetchActiveBatchCount() {
     const { count, error } = await supabase
@@ -338,8 +399,13 @@ export default function AdminDashboardPage() {
       console.error("Active batch count error:", error);
       return;
     }
+
     setActiveBatchCount(count ?? 0);
   }
+
+  /* ----------------------------------------------------------
+     UNREAD NOTIFICATIONS
+  ---------------------------------------------------------- */
 
   async function loadUnreadNotifications() {
     const {
@@ -362,16 +428,20 @@ export default function AdminDashboardPage() {
       setUnreadNotifications(0);
       return;
     }
+
     setUnreadNotifications(count ?? 0);
   }
 
   /* ----------------------------------------------------------
      INITIAL LOAD
   ---------------------------------------------------------- */
+
   async function loadData() {
+    setLoading(true);
+
     const [
-      { count: fCount },
-      { count: farmC },
+      farmerResult,
+      farmResult,
       turningsResult,
       recentReadings,
       activeBatchesResult,
@@ -380,7 +450,9 @@ export default function AdminDashboardPage() {
         .from("profiles")
         .select("*", { count: "exact", head: true })
         .eq("role", "farmer"),
-      supabase.from("farms").select("*", { count: "exact", head: true }),
+      supabase
+        .from("farms")
+        .select("*", { count: "exact", head: true }),
       fetchUpcomingTurnings(),
       fetchReadings(),
       fetchActiveBatches(),
@@ -390,51 +462,65 @@ export default function AdminDashboardPage() {
       fetchCompleted(),
     ]);
 
-    setFarmerCount(fCount ?? 0);
-    setFarmCount(farmC ?? 0);
+    if (farmerResult.error) {
+      console.error("Farmer count error:", farmerResult.error);
+    }
+
+    if (farmResult.error) {
+      console.error("Farm count error:", farmResult.error);
+    }
+
+    setFarmerCount(farmerResult.count ?? 0);
+    setFarmCount(farmResult.count ?? 0);
     setUpcomingTurnings(turningsResult ?? []);
     setReadings(recentReadings ?? []);
     setActiveBatches(activeBatchesResult ?? []);
+
     setLoading(false);
   }
 
   useEffect(() => {
     loadData();
     loadUnreadNotifications();
+
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* ----------------------------------------------------------
-     REALTIME (no page reload needed)
+     REALTIME
   ---------------------------------------------------------- */
+
   useEffect(() => {
     const channel = supabase
       .channel("admin-dashboard")
 
-      // New sensor reading from ESP32
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "sensor_readings" },
         (payload) => {
           const row = payload.new as Reading;
 
-          setReadings((prev) => {
-            const cutoff = Date.now() - DAY_MS;
-            return [...prev, row]
-              .filter((r) => new Date(r.recorded_at).getTime() >= cutoff)
+          setReadings((previous) => {
+            const cutoff = Date.now() - READINGS_HISTORY_DAYS * DAY_MS;
+
+            const merged = [...previous, row]
+              .filter(
+                (reading) =>
+                  new Date(reading.recorded_at).getTime() >= cutoff
+              )
               .sort(
                 (a, b) =>
                   new Date(a.recorded_at).getTime() -
                   new Date(b.recorded_at).getTime()
-              )
-              .slice(-READINGS_LIMIT);
+              );
+
+            return merged.slice(-READINGS_LIMIT);
           });
 
           fetchSensorStatus();
         }
       )
 
-      // Alerts
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "alerts" },
@@ -443,7 +529,6 @@ export default function AdminDashboardPage() {
         }
       )
 
-      // Turning schedules
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "turning_schedules" },
@@ -452,7 +537,6 @@ export default function AdminDashboardPage() {
         }
       )
 
-      // Fermentation batches
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "fermentation_batches" },
@@ -463,7 +547,6 @@ export default function AdminDashboardPage() {
         }
       )
 
-      // Sensors
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "sensors" },
@@ -472,7 +555,6 @@ export default function AdminDashboardPage() {
         }
       )
 
-      // Notifications
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "notifications" },
@@ -482,7 +564,6 @@ export default function AdminDashboardPage() {
       )
 
       .subscribe((status) => {
-        // Should print "SUBSCRIBED" in the browser console.
         console.log("Realtime status:", status);
       });
 
@@ -494,9 +575,8 @@ export default function AdminDashboardPage() {
 
   /* ----------------------------------------------------------
      POLLING BACKUP
-     Keeps the dashboard fresh even if realtime disconnects or
-     the browser tab was sleeping.
   ---------------------------------------------------------- */
+
   useEffect(() => {
     const refresh = () => {
       fetchReadings().then(setReadings);
@@ -504,61 +584,90 @@ export default function AdminDashboardPage() {
       fetchRecentAlerts();
     };
 
-    const id = setInterval(refresh, POLL_MS);
+    const intervalId = setInterval(refresh, POLL_MS);
 
     const onVisible = () => {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible") {
+        refresh();
+      }
     };
+
     document.addEventListener("visibilitychange", onVisible);
 
     return () => {
-      clearInterval(id);
+      clearInterval(intervalId);
       document.removeEventListener("visibilitychange", onVisible);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* ----------------------------------------------------------
-     CHART DATA
+     CHART RANGE FILTERING
   ---------------------------------------------------------- */
+
+  const rangeCutoff = Date.now() - RANGE_MS[chartRange];
+
+  const visibleReadings = useMemo(
+    () =>
+      readings.filter(
+        (reading) =>
+          new Date(reading.recorded_at).getTime() >= rangeCutoff
+      ),
+    [readings, rangeCutoff]
+  );
+
   const timeLabel = (iso: string) =>
-    new Date(iso).toLocaleTimeString([], {
+    new Date(iso).toLocaleTimeString("en-PH", {
       hour: "2-digit",
       minute: "2-digit",
     });
 
-  const buildPoints = (key: "temperature" | "ph" | "humidity") =>
-    readings
-      .filter((r) => r[key] !== null && r[key] !== undefined)
-      .map((r) => ({
-        label: timeLabel(r.recorded_at),
-        value: Number(r[key]),
+  const buildPoints = (
+    key: "temperature" | "ph" | "humidity"
+  ): ChartPoint[] =>
+    visibleReadings
+      .filter(
+        (reading) =>
+          reading[key] !== null &&
+          reading[key] !== undefined &&
+          Number.isFinite(Number(reading[key]))
+      )
+      .map((reading) => ({
+        label: timeLabel(reading.recorded_at),
+        value: Number(reading[key]),
+        timestamp: new Date(reading.recorded_at).getTime(),
       }));
 
-  const chartPoints = buildPoints("temperature");
-  const phChartPoints = buildPoints("ph");
-  const humidityChartPoints = buildPoints("humidity");
+  const temperaturePoints = buildPoints("temperature");
+  const phPoints = buildPoints("ph");
+  const humidityPoints = buildPoints("humidity");
 
   /* ----------------------------------------------------------
-     LATEST VALUES
-     Uses the newest NON-NULL value for each sensor type.
+     LATEST SENSOR VALUES
   ---------------------------------------------------------- */
+
   const latestOf = (key: "temperature" | "ph" | "humidity") =>
-    [...readings].reverse().find((r) => r[key] != null)?.[key] ?? null;
+    [...readings].reverse().find((reading) => reading[key] != null)?.[key] ??
+    null;
 
-  const t = latestOf("temperature");
-  const p = latestOf("ph");
-  const h = latestOf("humidity");
+  const temperature = latestOf("temperature");
+  const ph = latestOf("ph");
+  const humidity = latestOf("humidity");
 
-  const latestTemperature = t != null ? `${Number(t).toFixed(1)}°C` : "—";
-  const latestPh = p != null ? Number(p).toFixed(2) : "—";
-  const latestHumidity = h != null ? `${Number(h).toFixed(1)}%` : "—";
+  const latestTemperature =
+    temperature !== null ? `${Number(temperature).toFixed(1)}°C` : "—";
+
+  const latestPh =
+    ph !== null ? Number(ph).toFixed(2) : "—";
+
+  const latestHumidity =
+    humidity !== null ? `${Number(humidity).toFixed(1)}%` : "—";
 
   const latestReading =
     readings.length > 0 ? readings[readings.length - 1] : null;
 
   const lastUpdated = latestReading?.recorded_at
-    ? new Date(latestReading.recorded_at).toLocaleString([], {
+    ? new Date(latestReading.recorded_at).toLocaleString("en-PH", {
         month: "short",
         day: "numeric",
         year: "numeric",
@@ -570,8 +679,28 @@ export default function AdminDashboardPage() {
   const systemOperational = sensorsOnline > 0;
 
   /* ----------------------------------------------------------
+     SENSOR STATUS
+  ---------------------------------------------------------- */
+
+  const temperatureStatus = getRangeStatus(
+    temperature,
+    TEMPERATURE_MIN,
+    TEMPERATURE_MAX
+  );
+
+  const humidityStatus = getRangeStatus(
+    humidity,
+    HUMIDITY_MIN,
+    HUMIDITY_MAX
+  );
+
+  const phStatus: SensorStatus =
+    ph === null ? "unavailable" : PH_CALIBRATED ? "normal" : "calibration";
+
+  /* ----------------------------------------------------------
      LOADING
   ---------------------------------------------------------- */
+
   if (loading) {
     return (
       <div className="page-header dashboard-header">
@@ -590,6 +719,7 @@ export default function AdminDashboardPage() {
   /* ----------------------------------------------------------
      DASHBOARD
   ---------------------------------------------------------- */
+
   return (
     <div>
       {/* HEADER */}
@@ -628,11 +758,8 @@ export default function AdminDashboardPage() {
                   display: "inline-block",
                 }}
               />
-              <span>
-                {systemOperational
-                  ? "System Operational"
-                  : "No sensors online"}
-              </span>
+
+              {systemOperational ? "System Operational" : "No sensors online"}
             </div>
 
             <div
@@ -642,9 +769,7 @@ export default function AdminDashboardPage() {
               }}
             >
               Last updated:{" "}
-              <strong
-                style={{ color: "var(--color-text)", fontWeight: 600 }}
-              >
+              <strong style={{ color: "var(--color-text)", fontWeight: 600 }}>
                 {lastUpdated}
               </strong>
             </div>
@@ -666,23 +791,54 @@ export default function AdminDashboardPage() {
         <StatCard
           label="Sensors online / offline"
           value={`${sensorsOnline} / ${sensorsOffline}`}
-          color={sensorsOffline ? "red" : "green"}
+          color={sensorsOffline > 0 ? "red" : "green"}
         />
       </div>
 
       {/* CURRENT SENSOR VALUES */}
-      <div className="stat-grid" style={{ marginBottom: 20 }}>
-        <StatCard
-          label="Current temperature"
+      <div className="stat-grid" style={{ marginBottom: 12 }}>
+        <SensorValueCard
+          label="Bean temperature"
           value={latestTemperature}
-          color="red"
+          status={temperatureStatus}
+          description={`Target: ${TEMPERATURE_MIN}–${TEMPERATURE_MAX}°C`}
         />
-        <StatCard label="Current pH" value={latestPh} color="blue" />
-        <StatCard
-          label="Current humidity"
+
+        <SensorValueCard
+          label="pH level"
+          value={PH_CALIBRATED ? latestPh : "—"}
+          status={phStatus}
+          description={
+            PH_CALIBRATED
+              ? "Calibrated reading"
+              : "Calibration required"
+          }
+        />
+
+        <SensorValueCard
+          label="Humidity"
           value={latestHumidity}
-          color="green"
+          status={humidityStatus}
+          description={`Target: ${HUMIDITY_MIN}–${HUMIDITY_MAX}%`}
         />
+      </div>
+
+      {/* STATUS LEGEND */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 16,
+          flexWrap: "wrap",
+          marginBottom: 20,
+          fontSize: 11.5,
+          color: "var(--color-text-muted)",
+        }}
+      >
+        <StatusLegend color="#d69e20" label="Below target" />
+        <StatusLegend color="#218653" label="Within target" />
+        <StatusLegend color="#d64545" label="Above target" />
+        <StatusLegend color="#8b6bc1" label="Calibration required" />
       </div>
 
       {/* ACTIVE FERMENTATION PROGRESS */}
@@ -697,76 +853,36 @@ export default function AdminDashboardPage() {
           }}
         >
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-              <div
-                style={{
-                  width: 30,
-                  height: 30,
-                  borderRadius: 8,
-                  background: "rgba(108, 78, 246, 0.10)",
-                  color: "var(--color-primary, #6c4ef6)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <svg
-                  width="16"
-                  height="16"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M12 2v20" />
-                  <path d="M17 5c-2.5 1-4 2.7-5 5" />
-                  <path d="M7 5c2.5 1-4 2.7-5 5" />
-                  <path d="M17 19c-2.5-1-4-2.7-5-5" />
-                  <path d="M7 19c2.5-1-4-2.7-5-5" />
-                </svg>
-              </div>
-
-              <h3 style={{ margin: 0, fontSize: 16 }}>
-                Active Fermentation Progress
-              </h3>
-            </div>
+            <h3 style={{ margin: 0, fontSize: 16 }}>
+              Active Fermentation Progress
+            </h3>
 
             <div
               style={{
                 marginTop: 4,
-                marginLeft: 39,
                 fontSize: 12.5,
                 color: "var(--color-text-muted)",
               }}
             >
-              Current fermentation day of active cacao batches
+              Progress based on a planned 7-day fermentation period
             </div>
           </div>
 
           <a
             href="/admin/batches"
             className="btn-secondary"
-            style={{ padding: "7px 12px", fontSize: 12, whiteSpace: "nowrap" }}
+            style={{
+              padding: "7px 12px",
+              fontSize: 12,
+              whiteSpace: "nowrap",
+            }}
           >
             View all →
           </a>
         </div>
 
         {activeBatches.length === 0 ? (
-          <div
-            style={{
-              padding: "30px 16px",
-              textAlign: "center",
-              color: "var(--color-text-muted)",
-              fontSize: 13.5,
-              border: "1px dashed var(--color-border)",
-              borderRadius: 10,
-            }}
-          >
-            No active fermentation batches.
-          </div>
+          <EmptyRow text="No active fermentation batches." />
         ) : (
           <div style={{ overflowX: "auto", width: "100%" }}>
             <table
@@ -790,15 +906,15 @@ export default function AdminDashboardPage() {
 
               <tbody>
                 {activeBatches.map((batch) => {
-                  const day = getFermentationDay(batch.start_date);
+                  const progress = getBatchProgress(batch.start_date);
 
                   return (
                     <tr key={batch.id}>
-                      {/* Batch */}
                       <td style={tableCellStyle}>
                         <div style={{ fontWeight: 600, fontSize: 13.5 }}>
                           {batch.batch_code}
                         </div>
+
                         <div
                           style={{
                             marginTop: 3,
@@ -812,15 +928,13 @@ export default function AdminDashboardPage() {
                         </div>
                       </td>
 
-                      {/* Farmer */}
                       <td style={tableCellStyle}>{batch.farmer_name}</td>
 
-                      {/* Day */}
                       <td style={tableCellStyle}>
-                        {day !== null ? (
-                          <div>
+                        {progress ? (
+                          <>
                             <div style={{ fontWeight: 700, fontSize: 14 }}>
-                              Day {day}
+                              Day {progress.day}
                             </div>
                             <div
                               style={{
@@ -829,9 +943,9 @@ export default function AdminDashboardPage() {
                                 color: "var(--color-text-muted)",
                               }}
                             >
-                              Elapsed fermentation
+                              {progress.elapsedText}
                             </div>
-                          </div>
+                          </>
                         ) : (
                           <span
                             style={{
@@ -844,57 +958,70 @@ export default function AdminDashboardPage() {
                         )}
                       </td>
 
-                      {/* Progress (no fake total duration) */}
                       <td style={tableCellStyle}>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 10,
-                          }}
-                        >
-                          <div
-                            style={{
-                              flex: 1,
-                              height: 7,
-                              background: "rgba(108, 78, 246, 0.08)",
-                              borderRadius: 999,
-                              overflow: "hidden",
-                              minWidth: 90,
-                            }}
-                          >
+                        {progress ? (
+                          <>
                             <div
                               style={{
-                                width: "28%",
-                                height: "100%",
-                                background: "var(--color-primary, #6c4ef6)",
-                                borderRadius: 999,
-                                opacity: 0.45,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 10,
                               }}
-                            />
-                          </div>
+                            >
+                              <div
+                                style={{
+                                  flex: 1,
+                                  height: 8,
+                                  background: "rgba(108, 78, 246, 0.10)",
+                                  borderRadius: 999,
+                                  overflow: "hidden",
+                                  minWidth: 90,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    width: `${progress.percent}%`,
+                                    height: "100%",
+                                    background:
+                                      "var(--color-primary, #6c4ef6)",
+                                    borderRadius: 999,
+                                  }}
+                                />
+                              </div>
+
+                              <span
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {progress.percent}%
+                              </span>
+                            </div>
+
+                            <div
+                              style={{
+                                marginTop: 5,
+                                fontSize: 11,
+                                color: "var(--color-text-muted)",
+                              }}
+                            >
+                              {progress.remainingText}
+                            </div>
+                          </>
+                        ) : (
                           <span
                             style={{
                               fontSize: 12,
                               color: "var(--color-text-muted)",
-                              whiteSpace: "nowrap",
                             }}
                           >
-                            Elapsed
+                            Cannot calculate
                           </span>
-                        </div>
-                        <div
-                          style={{
-                            marginTop: 5,
-                            fontSize: 11,
-                            color: "var(--color-text-muted)",
-                          }}
-                        >
-                          Total duration unavailable
-                        </div>
+                        )}
                       </td>
 
-                      {/* Status */}
                       <td style={tableCellStyle}>
                         <span
                           style={{
@@ -907,7 +1034,6 @@ export default function AdminDashboardPage() {
                             color: "#218653",
                             fontSize: 11.5,
                             fontWeight: 600,
-                            textTransform: "capitalize",
                           }}
                         >
                           <span
@@ -918,7 +1044,7 @@ export default function AdminDashboardPage() {
                               background: "#218653",
                             }}
                           />
-                          {batch.status}
+                          Ongoing
                         </span>
                       </td>
                     </tr>
@@ -930,18 +1056,98 @@ export default function AdminDashboardPage() {
         )}
       </div>
 
+      {/* CHART RANGE SELECTOR */}
+      <div
+        className="card"
+        style={{
+          marginBottom: 16,
+          padding: 16,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 12,
+          }}
+        >
+          <div>
+            <h3 style={{ margin: 0, fontSize: 15 }}>
+              Sensor Reading History
+            </h3>
+
+            <div
+              style={{
+                marginTop: 4,
+                fontSize: 12,
+                color: "var(--color-text-muted)",
+              }}
+            >
+              Select a time range to inspect previous readings.
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              gap: 5,
+              flexWrap: "wrap",
+            }}
+          >
+            {(["6h", "12h", "24h", "3d", "7d"] as RangeOption[]).map(
+              (range) => {
+                const selected = chartRange === range;
+
+                return (
+                  <button
+                    key={range}
+                    type="button"
+                    onClick={() => setChartRange(range)}
+                    style={{
+                      padding: "7px 11px",
+                      borderRadius: 7,
+                      border: selected
+                        ? "1px solid var(--color-primary, #6c4ef6)"
+                        : "1px solid var(--color-border)",
+                      background: selected
+                        ? "rgba(108, 78, 246, 0.10)"
+                        : "transparent",
+                      color: selected
+                        ? "var(--color-primary, #6c4ef6)"
+                        : "var(--color-text-muted)",
+                      fontSize: 12,
+                      fontWeight: selected ? 700 : 500,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {range}
+                  </button>
+                );
+              }
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* TEMPERATURE TREND */}
-      <div className="card" style={{ marginBottom: 20 }}>
+      <div className="card" style={{ marginBottom: 20, padding: 20 }}>
         <TrendHeader
-          title="Temperature Trend"
+          title="Bean Temperature Trend"
           valueLabel="Current"
           value={latestTemperature}
+          subtitle={getRangeLabel(chartRange)}
         />
 
-        {chartPoints.length > 0 ? (
-          <SimpleLineChart points={chartPoints} />
+        {temperaturePoints.length > 0 ? (
+          <SimpleLineChart
+            points={temperaturePoints}
+            color="#d97732"
+            height={230}
+          />
         ) : (
-          <EmptyRow text="No readings yet." />
+          <EmptyRow text="No temperature readings in this period." />
         )}
       </div>
 
@@ -954,29 +1160,58 @@ export default function AdminDashboardPage() {
           marginBottom: 20,
         }}
       >
-        <div className="card">
+        <div className="card" style={{ padding: 20 }}>
           <TrendHeader
             title="pH Trend"
-            valueLabel="Latest"
-            value={latestPh}
+            valueLabel={PH_CALIBRATED ? "Latest" : "Status"}
+            value={PH_CALIBRATED ? latestPh : "Not calibrated"}
+            subtitle={getRangeLabel(chartRange)}
           />
-          {phChartPoints.length > 0 ? (
-            <SimpleLineChart points={phChartPoints} />
+
+          {!PH_CALIBRATED ? (
+            <div
+              style={{
+                padding: 14,
+                borderRadius: 9,
+                background: "rgba(139, 107, 193, 0.09)",
+                color: "#8060aa",
+                fontSize: 12.5,
+                lineHeight: 1.6,
+              }}
+            >
+              pH sensor calibration is required. The recorded values are not
+              displayed as valid pH measurements until calibration is
+              completed.
+            </div>
+          ) : phPoints.length > 0 ? (
+            <SimpleLineChart
+              points={phPoints}
+              color="#6c4ff6"
+              height={230}
+            />
           ) : (
-            <EmptyRow text="No pH readings yet." />
+            <EmptyRow text="No pH readings in this period." />
           )}
         </div>
 
-        <div className="card">
+        <div className="card" style={{ padding: 20 }}>
           <TrendHeader
             title="Humidity Trend"
-            valueLabel="Latest"
+            valueLabel="Current"
             value={latestHumidity}
+            subtitle={getRangeLabel(chartRange)}
           />
-          {humidityChartPoints.length > 0 ? (
-            <SimpleLineChart points={humidityChartPoints} />
+
+          {humidityPoints.length > 0 ? (
+            <SimpleLineChart
+            points={humidityPoints}
+            minY={0}
+            maxY={120}
+            step={10}
+            color="#3B82F6"
+          />
           ) : (
-            <EmptyRow text="No humidity readings yet." />
+            <EmptyRow text="No humidity readings in this period." />
           )}
         </div>
       </div>
@@ -989,7 +1224,7 @@ export default function AdminDashboardPage() {
           gap: 16,
         }}
       >
-        {/* Recent Alerts */}
+        {/* RECENT ALERTS */}
         <div className="card">
           <div
             style={{
@@ -1000,12 +1235,15 @@ export default function AdminDashboardPage() {
             }}
           >
             <h3 style={{ margin: 0, fontSize: 15 }}>Recent alerts</h3>
+
             <a href="/admin/monitoring/alerts" style={linkStyle}>
               View all →
             </a>
           </div>
 
-          {!recentAlerts.length && <EmptyRow text="No alerts recorded." />}
+          {!recentAlerts.length && (
+            <EmptyRow text="No alerts recorded." />
+          )}
 
           {recentAlerts.map((alert) => (
             <div
@@ -1023,8 +1261,9 @@ export default function AdminDashboardPage() {
                 }}
               >
                 <div style={{ fontWeight: 600, fontSize: 14 }}>
-                  {alert.fermentation_batches?.batch_code}
+                  {alert.fermentation_batches?.batch_code ?? "Unknown batch"}
                 </div>
+
                 <span
                   style={{ fontSize: 11, color: "var(--color-text-muted)" }}
                 >
@@ -1041,14 +1280,18 @@ export default function AdminDashboardPage() {
               >
                 {alert.alert_type === "high_temperature"
                   ? "High temperature"
-                  : "Low temperature"}{" "}
-                — {alert.temperature_value}°C
+                  : alert.alert_type === "low_temperature"
+                    ? "Low temperature"
+                    : alert.alert_type.replaceAll("_", " ")}
+                {alert.temperature_value != null
+                  ? ` — ${alert.temperature_value}°C`
+                  : ""}
               </div>
             </div>
           ))}
         </div>
 
-        {/* Upcoming Turnings */}
+        {/* UPCOMING TURNINGS */}
         <div className="card">
           <div
             style={{
@@ -1059,6 +1302,7 @@ export default function AdminDashboardPage() {
             }}
           >
             <h3 style={{ margin: 0, fontSize: 15 }}>Upcoming turnings</h3>
+
             <a href="/admin/turning" style={linkStyle}>
               View schedule →
             </a>
@@ -1082,8 +1326,8 @@ export default function AdminDashboardPage() {
             >
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>
-                  {turning.fermentation_batches?.batch_code} — Turning #
-                  {turning.turning_number}
+                  {turning.fermentation_batches?.batch_code ?? "Unknown batch"}{" "}
+                  — Turning #{turning.turning_number}
                 </div>
 
                 <div
@@ -1093,8 +1337,10 @@ export default function AdminDashboardPage() {
                     marginTop: 3,
                   }}
                 >
-                  {turning.fermentation_batches?.profiles?.full_name} ·{" "}
-                  {new Date(turning.scheduled_at).toLocaleString([], {
+                  {turning.fermentation_batches?.profiles?.full_name ??
+                    "Unknown farmer"}{" "}
+                  ·{" "}
+                  {new Date(turning.scheduled_at).toLocaleString("en-PH", {
                     month: "short",
                     day: "numeric",
                     hour: "2-digit",
@@ -1114,7 +1360,7 @@ export default function AdminDashboardPage() {
           ))}
         </div>
 
-        {/* Recently Completed */}
+        {/* RECENTLY COMPLETED */}
         <div className="card">
           <h3 style={{ marginBottom: 12, fontSize: 15 }}>
             Recently completed batches
@@ -1145,7 +1391,7 @@ export default function AdminDashboardPage() {
               >
                 Completed{" "}
                 {batch.completed_at
-                  ? new Date(batch.completed_at).toLocaleDateString()
+                  ? new Date(batch.completed_at).toLocaleDateString("en-PH")
                   : "—"}
               </div>
             </div>
@@ -1157,17 +1403,151 @@ export default function AdminDashboardPage() {
 }
 
 /* ============================================================
-   SMALL COMPONENTS
+   SENSOR VALUE CARD
+============================================================ */
+
+function SensorValueCard({
+  label,
+  value,
+  status,
+  description,
+}: {
+  label: string;
+  value: string;
+  status: SensorStatus;
+  description: string;
+}) {
+  const config: Record<
+    SensorStatus,
+    { label: string; color: string; background: string }
+  > = {
+    low: {
+      label: "Below target",
+      color: "#b7791f",
+      background: "rgba(214, 158, 32, 0.12)",
+    },
+    normal: {
+      label: "Within target",
+      color: "#218653",
+      background: "rgba(33, 150, 83, 0.10)",
+    },
+    high: {
+      label: "Above target",
+      color: "#d64545",
+      background: "rgba(214, 69, 69, 0.10)",
+    },
+    unavailable: {
+      label: "No reading",
+      color: "var(--color-text-muted)",
+      background: "var(--color-bg-subtle, rgba(120,120,120,0.08))",
+    },
+    calibration: {
+      label: "Calibration required",
+      color: "#8060aa",
+      background: "rgba(139, 107, 193, 0.10)",
+    },
+  };
+
+  const current = config[status];
+
+  return (
+    <div
+      className="card"
+      style={{
+        padding: 17,
+        borderTop: `3px solid ${current.color}`,
+      }}
+    >
+      <div
+        style={{
+          fontSize: 12,
+          color: "var(--color-text-muted)",
+          marginBottom: 7,
+        }}
+      >
+        {label}
+      </div>
+
+      <div
+        style={{
+          fontSize: 25,
+          lineHeight: 1.25,
+          fontWeight: 700,
+          color: "var(--color-text)",
+        }}
+      >
+        {value}
+      </div>
+
+      <div
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          padding: "4px 8px",
+          borderRadius: 999,
+          background: current.background,
+          color: current.color,
+          fontSize: 10.5,
+          fontWeight: 700,
+          marginTop: 9,
+        }}
+      >
+        {current.label}
+      </div>
+
+      <div
+        style={{
+          fontSize: 11,
+          color: "var(--color-text-muted)",
+          marginTop: 8,
+        }}
+      >
+        {description}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   STATUS LEGEND
+============================================================ */
+
+function StatusLegend({
+  color,
+  label,
+}: {
+  color: string;
+  label: string;
+}) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+      <span
+        style={{
+          width: 8,
+          height: 8,
+          borderRadius: "50%",
+          background: color,
+        }}
+      />
+      {label}
+    </div>
+  );
+}
+
+/* ============================================================
+   TREND HEADER
 ============================================================ */
 
 function TrendHeader({
   title,
   valueLabel,
   value,
+  subtitle,
 }: {
   title: string;
   valueLabel: string;
   value: string;
+  subtitle: string;
 }) {
   return (
     <div
@@ -1181,6 +1561,7 @@ function TrendHeader({
     >
       <div>
         <h3 style={{ margin: 0, fontSize: 15 }}>{title}</h3>
+
         <div
           style={{
             marginTop: 4,
@@ -1188,7 +1569,7 @@ function TrendHeader({
             color: "var(--color-text-muted)",
           }}
         >
-          Last 24 hours
+          {subtitle}
         </div>
       </div>
 
@@ -1196,11 +1577,16 @@ function TrendHeader({
         <div style={{ fontSize: 11.5, color: "var(--color-text-muted)" }}>
           {valueLabel}
         </div>
+
         <div style={{ fontWeight: 700, fontSize: 16 }}>{value}</div>
       </div>
     </div>
   );
 }
+
+/* ============================================================
+   EMPTY ROW
+============================================================ */
 
 function EmptyRow({ text }: { text: string }) {
   return (
@@ -1208,7 +1594,7 @@ function EmptyRow({ text }: { text: string }) {
       style={{
         color: "var(--color-text-muted)",
         fontSize: 13.5,
-        padding: "8px 0",
+        padding: "12px 0",
       }}
     >
       {text}
@@ -1222,7 +1608,7 @@ function EmptyRow({ text }: { text: string }) {
 
 const tableHeaderStyle: React.CSSProperties = {
   textAlign: "left",
-  padding: "10px 10px",
+  padding: "10px",
   borderBottom: "1px solid var(--color-border)",
   color: "var(--color-text-muted)",
   fontSize: 11.5,
@@ -1248,37 +1634,74 @@ const linkStyle: React.CSSProperties = {
    HELPERS
 ============================================================ */
 
-/* Start date = Day 1. Calculates only the elapsed day. */
-function getFermentationDay(startDate: string | null): number | null {
+function getRangeStatus(
+  value: number | null,
+  minimum: number,
+  maximum: number
+): SensorStatus {
+  if (value === null || !Number.isFinite(Number(value))) {
+    return "unavailable";
+  }
+
+  if (value < minimum) return "low";
+  if (value > maximum) return "high";
+
+  return "normal";
+}
+
+function getRangeLabel(range: RangeOption) {
+  const labels: Record<RangeOption, string> = {
+    "6h": "Last 6 hours",
+    "12h": "Last 12 hours",
+    "24h": "Last 24 hours",
+    "3d": "Last 3 days",
+    "7d": "Last 7 days",
+  };
+
+  return labels[range];
+}
+
+/* Start date is treated as Day 1.
+   Progress is calculated against a planned 168-hour duration. */
+
+function getBatchProgress(startDate: string | null) {
   if (!startDate) return null;
 
   const start = new Date(startDate);
   if (Number.isNaN(start.getTime())) return null;
 
-  const today = new Date();
-  const startDay = new Date(
-    start.getFullYear(),
-    start.getMonth(),
-    start.getDate()
-  );
-  const currentDay = new Date(
-    today.getFullYear(),
-    today.getMonth(),
-    today.getDate()
+  const elapsedMs = Math.max(0, Date.now() - start.getTime());
+  const totalMs = 7 * DAY_MS;
+
+  const elapsedHours = Math.floor(elapsedMs / (60 * 60 * 1000));
+  const day = Math.floor(elapsedMs / DAY_MS) + 1;
+  const percent = Math.min(
+    100,
+    Math.round((elapsedMs / totalMs) * 100)
   );
 
-  const elapsedDays = Math.floor(
-    (currentDay.getTime() - startDay.getTime()) / DAY_MS
+  const remainingMs = Math.max(0, totalMs - elapsedMs);
+  const remainingDays = Math.floor(remainingMs / DAY_MS);
+  const remainingHours = Math.floor(
+    (remainingMs % DAY_MS) / (60 * 60 * 1000)
   );
 
-  return Math.max(1, elapsedDays + 1);
+  return {
+    day,
+    percent,
+    elapsedText: `${elapsedHours} hour${elapsedHours === 1 ? "" : "s"} elapsed`,
+    remainingText:
+      remainingMs <= 0
+        ? "7-day target reached"
+        : `${remainingDays}d ${remainingHours}h remaining`,
+  };
 }
 
 function formatDate(dateString: string) {
   const date = new Date(dateString);
   if (Number.isNaN(date.getTime())) return "Unknown";
 
-  return date.toLocaleDateString([], {
+  return date.toLocaleDateString("en-PH", {
     month: "short",
     day: "numeric",
     year: "numeric",

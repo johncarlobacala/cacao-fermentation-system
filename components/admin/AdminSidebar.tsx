@@ -22,8 +22,8 @@ const NAV_GROUPS: NavGroup[] = [
     key: "farm-management",
     label: "Farm Management",
     items: [
-      { href: "/admin/users/farmers", text: "Farmers" },
-      { href: "/admin/farms", text: "Farms" },
+      { href: "/admin/users/farmers", text: "	Farm Details" },
+      { href: "/admin/farms", text: "	Land Registration" },
       { href: "/admin/users/create", text: "Create Account" },
     ],
   },
